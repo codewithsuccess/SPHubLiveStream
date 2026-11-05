@@ -1,5 +1,5 @@
 
-name: Browser to Rumble Live
+name: Browser Screen to Rumble
 
 on:
   workflow_dispatch:
@@ -10,7 +10,7 @@ jobs:
     timeout-minutes: 350
 
     steps:
-      - name: Install Requirements
+      - name: Install software
         run: |
           sudo apt-get update
           sudo apt-get install -y \
@@ -20,48 +20,63 @@ jobs:
             pulseaudio \
             pulseaudio-utils
 
-      - name: Start Virtual Screen and Audio
+      - name: Start virtual desktop
         run: |
-          Xvfb :99 -screen 0 1280x720x24 &
-          pulseaudio --start
-          pactl load-module module-null-sink \
-            sink_name=StreamAudio
-          echo "DISPLAY=:99" >> $GITHUB_ENV
+          Xvfb :99 \
+            -screen 0 1280x720x24 \
+            -ac &
+          
+          sleep 3
 
-      - name: Open Browser
+          pulseaudio --start
+
+          pactl load-module module-null-sink \
+            sink_name=StreamAudio \
+            sink_properties=device.description=StreamAudio
+
+          echo "DISPLAY=:99" >> "$GITHUB_ENV"
+
+      - name: Open browser
         env:
           PLAYER_URL: ${{ secrets.PLAYER_URL }}
         run: |
           chromium-browser \
             --no-sandbox \
-            --autoplay-policy=no-user-gesture-required \
             --disable-dev-shm-usage \
+            --autoplay-policy=no-user-gesture-required \
             --window-size=1280,720 \
             --start-fullscreen \
             "$PLAYER_URL" &
 
           sleep 30
 
-      - name: Stream Browser to Rumble
+      - name: Start livestream
         env:
           RTMP_URL: ${{ secrets.RTMP_URL }}
           STREAM_KEY: ${{ secrets.STREAM_KEY }}
         run: |
+          set -euo pipefail
+
           DEST="${RTMP_URL%/}/${STREAM_KEY#/}"
 
-          ffmpeg \
+          ffmpeg -hide_banner -loglevel info \
+            -thread_queue_size 1024 \
             -f x11grab \
             -framerate 30 \
             -video_size 1280x720 \
             -i :99.0 \
+            -thread_queue_size 1024 \
             -f pulse \
             -i StreamAudio.monitor \
             -c:v libx264 \
             -preset veryfast \
+            -tune zerolatency \
             -b:v 2500k \
             -maxrate 2500k \
             -bufsize 5000k \
+            -g 60 \
             -pix_fmt yuv420p \
             -c:a aac \
             -b:a 128k \
+            -ar 44100 \
             -f flv "$DEST"
