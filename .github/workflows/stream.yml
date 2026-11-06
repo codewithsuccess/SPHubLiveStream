@@ -1,43 +1,55 @@
-
-name: M3U8 to Rumble Live
+name: M3U8 to Rumble Live - My PC
 
 on:
   workflow_dispatch:
 
 jobs:
   livestream:
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, Windows, X64]
     timeout-minutes: 350
 
     steps:
-      - name: Install FFmpeg
+      - name: Check FFmpeg
+        shell: powershell
         run: |
-          sudo apt-get update
-          sudo apt-get install -y ffmpeg
+          ffmpeg -version
 
-      - name: Start Livestream
+      - name: Start Rumble Livestream
+        shell: powershell
         env:
           M3U8_URL: ${{ secrets.M3U8_URL }}
           RTMP_URL: ${{ secrets.RTMP_URL }}
           STREAM_KEY: ${{ secrets.STREAM_KEY }}
 
         run: |
-          set -euo pipefail
+          $ErrorActionPreference = "Stop"
 
-          DEST="${RTMP_URL%/}/${STREAM_KEY#/}"
+          if (-not $env:M3U8_URL) {
+              throw "M3U8_URL is missing"
+          }
 
-          ffmpeg -hide_banner -loglevel info \
-            -rw_timeout 15000000 \
-            -i "$M3U8_URL" \
-            -map 0:v:0 \
-            -map '0:a:0?' \
-            -c:v libx264 \
-            -preset veryfast \
-            -b:v 2500k \
-            -maxrate 2500k \
-            -bufsize 5000k \
-            -g 60 \
-            -c:a aac \
-            -b:a 128k \
-            -ar 44100 \
+          if (-not $env:RTMP_URL -or -not $env:STREAM_KEY) {
+              throw "Rumble credentials are missing"
+          }
+
+          $DEST = "$($env:RTMP_URL.TrimEnd('/'))/$($env:STREAM_KEY.TrimStart('/'))"
+
+          ffmpeg -hide_banner -loglevel info `
+            -rw_timeout 15000000 `
+            -i "$env:M3U8_URL" `
+            -map 0:v:0 `
+            -map "0:a:0?" `
+            -c:v libx264 `
+            -preset veryfast `
+            -b:v 2500k `
+            -maxrate 2500k `
+            -bufsize 5000k `
+            -g 60 `
+            -c:a aac `
+            -b:a 128k `
+            -ar 44100 `
             -f flv "$DEST"
+
+          if ($LASTEXITCODE -ne 0) {
+              throw "FFmpeg exited with an error"
+          }
