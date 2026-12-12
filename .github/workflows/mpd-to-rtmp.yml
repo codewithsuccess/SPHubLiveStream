@@ -1,0 +1,42 @@
+
+name: SPHub MPD to RTMP
+
+on:
+  workflow_dispatch:
+
+jobs:
+  broadcast:
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+
+    steps:
+      - name: Install FFmpeg and Python
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ffmpeg python3
+          ffmpeg -version
+
+      - name: Validate configuration
+        env:
+          MPD_URL: ${{ secrets.MPD_URL }}
+          CLEARKEY_KID: ${{ secrets.CLEARKEY_KID }}
+          CLEARKEY_KEY: ${{ secrets.CLEARKEY_KEY }}
+          MPD_REFERER: ${{ secrets.MPD_REFERER }}
+          MPD_ORIGIN: ${{ secrets.MPD_ORIGIN }}
+          MPD_USER_AGENT: ${{ secrets.MPD_USER_AGENT }}
+          RTMP_SERVER: ${{ secrets.RTMP_SERVER }}
+          RTMP_KEY: ${{ secrets.RTMP_KEY }}
+
+        run: |
+          set -euo pipefail
+
+          for name in MPD_URL RTMP_SERVER RTMP_KEY; do
+            if [ -z "${!name:-}" ]; then
+              echo "Missing required secret: $name"
+              exit 1
+            fi
+          done
+
+          echo "MPD source configured."
+          echo "RTMP destination configured."
+          echo "FFmpeg is ready."
