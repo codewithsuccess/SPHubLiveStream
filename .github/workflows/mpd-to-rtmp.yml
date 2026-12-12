@@ -24,8 +24,8 @@ jobs:
           MPD_REFERER: ${{ secrets.MPD_REFERER }}
           MPD_ORIGIN: ${{ secrets.MPD_ORIGIN }}
           MPD_USER_AGENT: ${{ secrets.MPD_USER_AGENT }}
-          RTMP_SERVER: ${{ secrets.RTMP_SERVER }}
-          RTMP_KEY: ${{ secrets.RTMP_KEY }}
+          RTMP_URL: ${{ secrets.RTMP_URL }}
+          STREAM_KEY: ${{ secrets.STREAM_KEY }}
 
         run: |
           set -euo pipefail
