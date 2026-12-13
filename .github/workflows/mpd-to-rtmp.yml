@@ -27,30 +27,48 @@ jobs:
       - name: Validate secrets
         env:
           MPD_URL:     ${{ secrets.MPD_URL }}
+          RTMP_URL:    ${{ secrets.RTMP_URL }}
+          STREAM_KEY:  ${{ secrets.STREAM_KEY }}
           RTMP_SERVER: ${{ secrets.RTMP_SERVER }}
           RTMP_KEY:    ${{ secrets.RTMP_KEY }}
         run: |
           set -e
-          for v in MPD_URL RTMP_SERVER RTMP_KEY; do
-            [ -n "${!v}" ] || { echo "::error::Missing secret: $v"; exit 1; }
-          done
-          echo "MPD_URL     = $MPD_URL"
-          echo "RTMP_SERVER = $RTMP_SERVER"
-          echo "RTMP_KEY    = ****(${#RTMP_KEY} chars)"
+
+          echo "MPD_URL set:     $([ -n "$MPD_URL" ] && echo yes || echo NO)"
+          echo "RTMP_URL set:    $([ -n "$RTMP_URL" ] && echo yes || echo NO)"
+          echo "STREAM_KEY set:  $([ -n "$STREAM_KEY" ] && echo yes || echo NO)"
+          echo "RTMP_SERVER set: $([ -n "$RTMP_SERVER" ] && echo yes || echo NO)"
+          echo "RTMP_KEY set:    $([ -n "$RTMP_KEY" ] && echo yes || echo NO)"
+
+          # Accept either naming pair
+          SERVER="${RTMP_URL:-$RTMP_SERVER}"
+          KEY="${STREAM_KEY:-$RTMP_KEY}"
+
+          [ -n "$MPD_URL" ] || { echo "::error::Missing secret: MPD_URL"; exit 1; }
+          [ -n "$SERVER" ]  || { echo "::error::Missing secret: RTMP_URL (or RTMP_SERVER)"; exit 1; }
+          [ -n "$KEY" ]     || { echo "::error::Missing secret: STREAM_KEY (or RTMP_KEY)"; exit 1; }
+
+          # Trim any trailing slash so we don't build "server//key"
+          SERVER="${SERVER%/}"
+
+          echo "Using RTMP server: $SERVER"
+          echo "Using stream key length: ${#KEY}"
+
+          echo "SERVER=$SERVER" >> "$GITHUB_ENV"
+          echo "KEY=$KEY"       >> "$GITHUB_ENV"
 
       - name: Go live (auto-restart loop)
         env:
-          MPD_URL:     ${{ secrets.MPD_URL }}
-          RTMP_SERVER: ${{ secrets.RTMP_SERVER }}
-          RTMP_KEY:    ${{ secrets.RTMP_KEY }}
-          MAX_MIN:     ${{ github.event.inputs.max_minutes }}
+          MPD_URL: ${{ secrets.MPD_URL }}
+          MAX_MIN: ${{ github.event.inputs.max_minutes }}
         run: |
           set -uo pipefail
 
-          RTMP_URL="${RTMP_SERVER}/${RTMP_KEY}"
+          PUSH_URL="${SERVER}/${KEY}"
           DEADLINE=$(( $(date +%s) + MAX_MIN * 60 ))
 
           echo "::notice::Going live until $(date -d @${DEADLINE} -u '+%H:%M UTC')"
+          echo "Pushing to: ${SERVER}/****"
 
           attempt=0
           while [ "$(date +%s)" -lt "$DEADLINE" ]; do
@@ -66,10 +84,10 @@ jobs:
               -g 60 -keyint_min 60 -sc_threshold 0 \
               -pix_fmt yuv420p \
               -c:a aac -b:a 128k -ar 44100 \
-              -f flv "$RTMP_URL" \
+              -f flv "$PUSH_URL" \
               || echo "::warning::ffmpeg exited with $? (attempt $attempt)"
 
-            # backoff: 2s, 4s, 8s ... capped at 30s
+            # Backoff: 2s, 4s, 8s, 16s, then 30s cap
             sleep $(( attempt < 5 ? 2**attempt : 30 ))
           done
 
