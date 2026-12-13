@@ -1,22 +1,23 @@
-name: Restream DASH to RTMP
+name: Live Restream DASH to RTMP
 
 on:
   workflow_dispatch:
     inputs:
-      duration:
-        description: 'Max restream duration in seconds (0 = until stream ends)'
+      max_minutes:
+        description: 'Max live duration in minutes (max 350)'
         required: false
-        default: '0'
+        default: '350'
+
+concurrency:
+  group: live-restream
+  cancel-in-progress: true
 
 jobs:
-  restream:
+  live:
     runs-on: ubuntu-latest
-    timeout-minutes: 350   # GitHub max is 360; leave headroom
+    timeout-minutes: 355
 
     steps:
-      - name: Checkout
-        uses: actions/checkout@v4
-
       - name: Install FFmpeg
         run: |
           sudo apt-get update
@@ -26,47 +27,50 @@ jobs:
       - name: Validate secrets
         env:
           MPD_URL:     ${{ secrets.MPD_URL }}
-          RTMP_SERVER: ${{ secrets.RTMP_URL }}
-          RTMP_KEY:    ${{ secrets.STREAM_KEY }}
+          RTMP_SERVER: ${{ secrets.RTMP_SERVER }}
+          RTMP_KEY:    ${{ secrets.RTMP_KEY }}
         run: |
           set -e
-          missing=0
           for v in MPD_URL RTMP_SERVER RTMP_KEY; do
-            if [ -z "${!v}" ]; then
-              echo "::error::Missing secret: $v"
-              missing=1
-            fi
+            [ -n "${!v}" ] || { echo "::error::Missing secret: $v"; exit 1; }
           done
-          [ "$missing" -eq 0 ] || exit 1
           echo "MPD_URL     = $MPD_URL"
           echo "RTMP_SERVER = $RTMP_SERVER"
-          echo "RTMP_KEY    = ****(length=${#RTMP_KEY})"
+          echo "RTMP_KEY    = ****(${#RTMP_KEY} chars)"
 
-      - name: Restream DASH (MPD) to RTMP
+      - name: Go live (auto-restart loop)
         env:
           MPD_URL:     ${{ secrets.MPD_URL }}
           RTMP_SERVER: ${{ secrets.RTMP_SERVER }}
           RTMP_KEY:    ${{ secrets.RTMP_KEY }}
-          DURATION:    ${{ github.event.inputs.duration }}
+          MAX_MIN:     ${{ github.event.inputs.max_minutes }}
         run: |
-          set -euo pipefail
+          set -uo pipefail
 
-          # Build the full RTMP URL: server + "/" + stream key
           RTMP_URL="${RTMP_SERVER}/${RTMP_KEY}"
-          echo "Pushing to: ${RTMP_SERVER}/****"
+          DEADLINE=$(( $(date +%s) + MAX_MIN * 60 ))
 
-          # Optional duration cap
-          DUR_ARG=""
-          if [ "${DURATION:-0}" != "0" ]; then
-            DUR_ARG="-t ${DURATION}"
-          fi
+          echo "::notice::Going live until $(date -d @${DEADLINE} -u '+%H:%M UTC')"
 
-          ffmpeg -hide_banner -nostdin -loglevel info \
-            -re -i "$MPD_URL" \
-            $DUR_ARG \
-            -c:v libx264 -preset veryfast -tune zerolatency \
-            -b:v 3000k -maxrate 3000k -bufsize 6000k \
-            -g 60 -keyint_min 60 -sc_threshold 0 \
-            -pix_fmt yuv420p \
-            -c:a aac -b:a 128k -ar 44100 \
-            -f flv "$RTMP_URL"
+          attempt=0
+          while [ "$(date +%s)" -lt "$DEADLINE" ]; do
+            attempt=$((attempt + 1))
+            remaining=$(( DEADLINE - $(date +%s) ))
+            echo "--- Attempt $attempt | remaining ${remaining}s ---"
+
+            ffmpeg -hide_banner -nostdin -loglevel info \
+              -re -i "$MPD_URL" \
+              -t "$remaining" \
+              -c:v libx264 -preset veryfast -tune zerolatency \
+              -b:v 3000k -maxrate 3000k -bufsize 6000k \
+              -g 60 -keyint_min 60 -sc_threshold 0 \
+              -pix_fmt yuv420p \
+              -c:a aac -b:a 128k -ar 44100 \
+              -f flv "$RTMP_URL" \
+              || echo "::warning::ffmpeg exited with $? (attempt $attempt)"
+
+            # backoff: 2s, 4s, 8s ... capped at 30s
+            sleep $(( attempt < 5 ? 2**attempt : 30 ))
+          done
+
+          echo "::notice::Live session finished after ${attempt} attempts"
