@@ -1,42 +1,72 @@
-
-name: SPHub MPD to RTMP
+name: Restream DASH to RTMP
 
 on:
   workflow_dispatch:
+    inputs:
+      duration:
+        description: 'Max restream duration in seconds (0 = until stream ends)'
+        required: false
+        default: '0'
 
 jobs:
-  broadcast:
+  restream:
     runs-on: ubuntu-latest
-    timeout-minutes: 350
+    timeout-minutes: 350   # GitHub max is 360; leave headroom
 
     steps:
-      - name: Install FFmpeg and Python
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install FFmpeg
         run: |
           sudo apt-get update
-          sudo apt-get install -y ffmpeg python3
-          ffmpeg -version
+          sudo apt-get install -y ffmpeg
+          ffmpeg -version | head -n 1
 
-      - name: Validate configuration
+      - name: Validate secrets
         env:
-          MPD_URL: ${{ secrets.MPD_URL }}
-          CLEARKEY_KID: ${{ secrets.CLEARKEY_KID }}
-          CLEARKEY_KEY: ${{ secrets.CLEARKEY_KEY }}
-          MPD_REFERER: ${{ secrets.MPD_REFERER }}
-          MPD_ORIGIN: ${{ secrets.MPD_ORIGIN }}
-          MPD_USER_AGENT: ${{ secrets.MPD_USER_AGENT }}
-          RTMP_URL: ${{ secrets.RTMP_URL }}
-          STREAM_KEY: ${{ secrets.STREAM_KEY }}
+          MPD_URL:     ${{ secrets.MPD_URL }}
+          RTMP_SERVER: ${{ secrets.RTMP_URL }}
+          RTMP_KEY:    ${{ secrets.STREAM_KEY }}
+        run: |
+          set -e
+          missing=0
+          for v in MPD_URL RTMP_SERVER RTMP_KEY; do
+            if [ -z "${!v}" ]; then
+              echo "::error::Missing secret: $v"
+              missing=1
+            fi
+          done
+          [ "$missing" -eq 0 ] || exit 1
+          echo "MPD_URL     = $MPD_URL"
+          echo "RTMP_SERVER = $RTMP_SERVER"
+          echo "RTMP_KEY    = ****(length=${#RTMP_KEY})"
 
+      - name: Restream DASH (MPD) to RTMP
+        env:
+          MPD_URL:     ${{ secrets.MPD_URL }}
+          RTMP_SERVER: ${{ secrets.RTMP_SERVER }}
+          RTMP_KEY:    ${{ secrets.RTMP_KEY }}
+          DURATION:    ${{ github.event.inputs.duration }}
         run: |
           set -euo pipefail
 
-          for name in MPD_URL RTMP_SERVER RTMP_KEY; do
-            if [ -z "${!name:-}" ]; then
-              echo "Missing required secret: $name"
-              exit 1
-            fi
-          done
+          # Build the full RTMP URL: server + "/" + stream key
+          RTMP_URL="${RTMP_SERVER}/${RTMP_KEY}"
+          echo "Pushing to: ${RTMP_SERVER}/****"
 
-          echo "MPD source configured."
-          echo "RTMP destination configured."
-          echo "FFmpeg is ready."
+          # Optional duration cap
+          DUR_ARG=""
+          if [ "${DURATION:-0}" != "0" ]; then
+            DUR_ARG="-t ${DURATION}"
+          fi
+
+          ffmpeg -hide_banner -nostdin -loglevel info \
+            -re -i "$MPD_URL" \
+            $DUR_ARG \
+            -c:v libx264 -preset veryfast -tune zerolatency \
+            -b:v 3000k -maxrate 3000k -bufsize 6000k \
+            -g 60 -keyint_min 60 -sc_threshold 0 \
+            -pix_fmt yuv420p \
+            -c:a aac -b:a 128k -ar 44100 \
+            -f flv "$RTMP_URL"
