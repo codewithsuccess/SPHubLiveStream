@@ -58,9 +58,9 @@ jobs:
             -c:v libx264 \
             -preset ultrafast \
             -tune zerolatency \
-            -b:v 2000k \
-            -maxrate 2000k \
-            -bufsize 4000k \
+            -b:v 2500k \
+            -maxrate 2500k \
+            -bufsize 5000k \
             -pix_fmt yuv420p \
             -r 30 \
             -g 60 \
