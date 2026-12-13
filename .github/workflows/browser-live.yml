@@ -1,82 +1,117 @@
-
-name: Browser Screen to Rumble
+name: Live Restream DASH (ClearKey) to RTMP With Logo
 
 on:
   workflow_dispatch:
+    inputs:
+      max_minutes:
+        description: 'Max live duration in minutes (max 350)'
+        required: false
+        default: '350'
+
+concurrency:
+  group: live-restream
+  cancel-in-progress: true
 
 jobs:
-  livestream:
-    runs-on: ubuntu-22.04
-    timeout-minutes: 350
+  live:
+    runs-on: ubuntu-latest
+    timeout-minutes: 355
 
     steps:
-      - name: Install software
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install FFmpeg and tools
         run: |
           sudo apt-get update
-          sudo apt-get install -y \
-            ffmpeg \
-            chromium-browser \
-            xvfb \
-            pulseaudio \
-            pulseaudio-utils
+          sudo apt-get install -y ffmpeg xxd
+          ffmpeg -version | head -n 1
 
-      - name: Start virtual desktop
+      - name: Verify logo exists
         run: |
-          Xvfb :99 \
-            -screen 0 1280x720x24 \
-            -ac &
-          
-          sleep 3
+          LOGO="logo-sphub live stream.png"
+          [ -s "$LOGO" ] || { echo "::error::logo file not found: $LOGO"; ls -la; exit 1; }
+          echo "Logo size: $(stat -c%s "$LOGO") bytes"
 
-          pulseaudio --start
-
-          pactl load-module module-null-sink \
-            sink_name=StreamAudio \
-            sink_properties=device.description=StreamAudio
-
-          echo "DISPLAY=:99" >> "$GITHUB_ENV"
-
-      - name: Open browser
+      - name: Validate and convert secrets
         env:
-          PLAYER_URL: ${{ secrets.PLAYER_URL }}
+          MPD_URL:        ${{ secrets.MPD_URL }}
+          MPD_ORIGIN:     ${{ secrets.MPD_ORIGIN }}
+          MPD_REFERER:    ${{ secrets.MPD_REFERER }}
+          MPD_USER_AGENT: ${{ secrets.MPD_USER_AGENT }}
+          CLEARKEY_KID:   ${{ secrets.CLEARKEY_KID }}
+          CLEARKEY_KEY:   ${{ secrets.CLEARKEY_KEY }}
+          RTMP_URL:       ${{ secrets.RTMP_URL }}
+          STREAM_KEY:     ${{ secrets.STREAM_KEY }}
         run: |
-          chromium-browser \
-            --no-sandbox \
-            --disable-dev-shm-usage \
-            --autoplay-policy=no-user-gesture-required \
-            --window-size=1280,720 \
-            --start-fullscreen \
-            "$PLAYER_URL" &
+          set -e
+          for v in MPD_URL MPD_ORIGIN MPD_REFERER MPD_USER_AGENT \
+                   CLEARKEY_KID CLEARKEY_KEY RTMP_URL STREAM_KEY; do
+            [ -n "${!v}" ] || { echo "::error::Missing secret: $v"; exit 1; }
+          done
 
-          sleep 30
+          to_hex() {
+            local v="$1"
+            if [[ "$v" =~ ^[0-9a-fA-F]{32}$ ]]; then
+              echo "${v,,}"
+            else
+              echo -n "$v" | tr '_-' '/+' | base64 -d 2>/dev/null | xxd -p -c 256
+            fi
+          }
+          KEY_HEX=$(to_hex "$CLEARKEY_KEY")
+          KID_HEX=$(to_hex "$CLEARKEY_KID")
+          [[ "$KEY_HEX" =~ ^[0-9a-f]{32}$ ]] || { echo "::error::CLEARKEY_KEY bad: '$KEY_HEX'"; exit 1; }
+          [[ "$KID_HEX" =~ ^[0-9a-f]{32}$ ]] || { echo "::error::CLEARKEY_KID bad: '$KID_HEX'"; exit 1; }
 
-      - name: Start livestream
+          SERVER="${RTMP_URL%/}"
+          {
+            echo "SERVER=$SERVER"
+            echo "STREAM_KEY=$STREAM_KEY"
+            echo "KEY_HEX=$KEY_HEX"
+            echo "KID_HEX=$KID_HEX"
+          } >> "$GITHUB_ENV"
+          echo "Secrets OK. KEY_HEX=$KEY_HEX"
+
+      - name: Go live (auto-restart loop, with logo overlay)
         env:
-          RTMP_URL: ${{ secrets.RTMP_URL }}
-          STREAM_KEY: ${{ secrets.STREAM_KEY }}
+          MPD_URL:        ${{ secrets.MPD_URL }}
+          MPD_ORIGIN:     ${{ secrets.MPD_ORIGIN }}
+          MPD_REFERER:    ${{ secrets.MPD_REFERER }}
+          MPD_USER_AGENT: ${{ secrets.MPD_USER_AGENT }}
+          MAX_MIN:        ${{ github.event.inputs.max_minutes }}
+          LOGO:           logo-sphub live stream.png
         run: |
-          set -euo pipefail
+          set -uo pipefail
+          PUSH_URL="${SERVER}/${STREAM_KEY}"
+          DEADLINE=$(( $(date +%s) + MAX_MIN * 60 ))
+          HEADER_STR=$(printf 'Origin: %s\r\nReferer: %s\r\n' "$MPD_ORIGIN" "$MPD_REFERER")
 
-          DEST="${RTMP_URL%/}/${STREAM_KEY#/}"
+          echo "::notice::Going live until $(date -d @${DEADLINE} -u '+%H:%M UTC')"
+          echo "Pushing to: ${SERVER}/****"
 
-          ffmpeg -hide_banner -loglevel info \
-            -thread_queue_size 1024 \
-            -f x11grab \
-            -framerate 30 \
-            -video_size 1280x720 \
-            -i :99.0 \
-            -thread_queue_size 1024 \
-            -f pulse \
-            -i StreamAudio.monitor \
-            -c:v libx264 \
-            -preset veryfast \
-            -tune zerolatency \
-            -b:v 2500k \
-            -maxrate 2500k \
-            -bufsize 5000k \
-            -g 60 \
-            -pix_fmt yuv420p \
-            -c:a aac \
-            -b:a 128k \
-            -ar 44100 \
-            -f flv "$DEST"
+          attempt=0
+          while [ "$(date +%s)" -lt "$DEADLINE" ]; do
+            attempt=$((attempt + 1))
+            remaining=$(( DEADLINE - $(date +%s) ))
+            echo "--- Attempt $attempt | remaining ${remaining}s ---"
+
+            ffmpeg -hide_banner -nostdin -loglevel info \
+              -user_agent "$MPD_USER_AGENT" \
+              -headers "$HEADER_STR" \
+              -cenc_decryption_key "$KEY_HEX" \
+              -re -i "$MPD_URL" \
+              -loop 1 -i "$LOGO" \
+              -filter_complex "[0:v]scale=1280:720:force_original_aspect_ratio=decrease,pad=1280:720:(ow-iw)/2:(oh-ih)/2[v0];[1:v]scale=150:-1[logo];[v0][logo]overlay=W-w-24:24:format=auto[v]" \
+              -map "[v]" -map 0:a? \
+              -t "$remaining" \
+              -c:v libx264 -preset veryfast -tune zerolatency \
+              -b:v 3000k -maxrate 3000k -bufsize 6000k \
+              -g 60 -keyint_min 60 -sc_threshold 0 \
+              -pix_fmt yuv420p \
+              -c:a aac -b:a 128k -ar 44100 \
+              -f flv "$PUSH_URL" \
+              || echo "::warning::ffmpeg exited with $? (attempt $attempt)"
+
+            sleep $(( attempt < 5 ? 2**attempt : 30 ))
+          done
+          echo "::notice::Live session finished after ${attempt} attempts"
