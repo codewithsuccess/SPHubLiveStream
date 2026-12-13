@@ -1,4 +1,4 @@
-name: Live Restream DASH to RTMP
+name: Live Restream DASH (ClearKey) to RTMP
 
 on:
   workflow_dispatch:
@@ -26,49 +26,53 @@ jobs:
 
       - name: Validate secrets
         env:
-          MPD_URL:     ${{ secrets.MPD_URL }}
-          RTMP_URL:    ${{ secrets.RTMP_URL }}
-          STREAM_KEY:  ${{ secrets.STREAM_KEY }}
-          RTMP_SERVER: ${{ secrets.RTMP_SERVER }}
-          RTMP_KEY:    ${{ secrets.RTMP_KEY }}
+          MPD_URL:          ${{ secrets.MPD_URL }}
+          MPD_ORIGIN:       ${{ secrets.MPD_ORIGIN }}
+          MPD_REFERER:      ${{ secrets.MPD_REFERER }}
+          MPD_USER_AGENT:   ${{ secrets.MPD_USER_AGENT }}
+          CLEARKEY_KID:     ${{ secrets.CLEARKEY_KID }}
+          CLEARKEY_KEY:     ${{ secrets.CLEARKEY_KEY }}
+          RTMP_URL:         ${{ secrets.RTMP_URL }}
+          STREAM_KEY:       ${{ secrets.STREAM_KEY }}
         run: |
           set -e
+          for v in MPD_URL MPD_ORIGIN MPD_REFERER MPD_USER_AGENT CLEARKEY_KID CLEARKEY_KEY RTMP_URL STREAM_KEY; do
+            [ -n "${!v}" ] || { echo "::error::Missing secret: $v"; exit 1; }
+          done
 
-          echo "MPD_URL set:     $([ -n "$MPD_URL" ] && echo yes || echo NO)"
-          echo "RTMP_URL set:    $([ -n "$RTMP_URL" ] && echo yes || echo NO)"
-          echo "STREAM_KEY set:  $([ -n "$STREAM_KEY" ] && echo yes || echo NO)"
-          echo "RTMP_SERVER set: $([ -n "$RTMP_SERVER" ] && echo yes || echo NO)"
-          echo "RTMP_KEY set:    $([ -n "$RTMP_KEY" ] && echo yes || echo NO)"
+          # 去掉 RTMP_URL 末尾可能的斜杠
+          SERVER="${RTMP_URL%/}"
 
-          # Accept either naming pair
-          SERVER="${RTMP_URL:-$RTMP_SERVER}"
-          KEY="${STREAM_KEY:-$RTMP_KEY}"
+          {
+            echo "SERVER=$SERVER"
+            echo "STREAM_KEY=$STREAM_KEY"
+            echo "CLEARKEY_KID=$CLEARKEY_KID"
+            echo "CLEARKEY_KEY=$CLEARKEY_KEY"
+          } >> "$GITHUB_ENV"
 
-          [ -n "$MPD_URL" ] || { echo "::error::Missing secret: MPD_URL"; exit 1; }
-          [ -n "$SERVER" ]  || { echo "::error::Missing secret: RTMP_URL (or RTMP_SERVER)"; exit 1; }
-          [ -n "$KEY" ]     || { echo "::error::Missing secret: STREAM_KEY (or RTMP_KEY)"; exit 1; }
-
-          # Trim any trailing slash so we don't build "server//key"
-          SERVER="${SERVER%/}"
-
-          echo "Using RTMP server: $SERVER"
-          echo "Using stream key length: ${#KEY}"
-
-          echo "SERVER=$SERVER" >> "$GITHUB_ENV"
-          echo "KEY=$KEY"       >> "$GITHUB_ENV"
+          echo "All required secrets present."
 
       - name: Go live (auto-restart loop)
         env:
-          MPD_URL: ${{ secrets.MPD_URL }}
-          MAX_MIN: ${{ github.event.inputs.max_minutes }}
+          MPD_URL:        ${{ secrets.MPD_URL }}
+          MPD_ORIGIN:     ${{ secrets.MPD_ORIGIN }}
+          MPD_REFERER:    ${{ secrets.MPD_REFERER }}
+          MPD_USER_AGENT: ${{ secrets.MPD_USER_AGENT }}
+          MAX_MIN:        ${{ github.event.inputs.max_minutes }}
         run: |
           set -uo pipefail
 
-          PUSH_URL="${SERVER}/${KEY}"
+          PUSH_URL="${SERVER}/${STREAM_KEY}"
           DEADLINE=$(( $(date +%s) + MAX_MIN * 60 ))
 
           echo "::notice::Going live until $(date -d @${DEADLINE} -u '+%H:%M UTC')"
           echo "Pushing to: ${SERVER}/****"
+
+          # ClearKey 的 KID 与 KEY 拼成 ffmpeg 需要的格式（两者均为 hex）
+          # ffmpeg dash demuxer 的 cenc_decryption_key 只接受 key 本身
+          # KID 用来标识，但实际解密只需要 key
+          echo "Using ClearKey KID length: ${#CLEARKEY_KID}"
+          echo "Using ClearKey KEY length: ${#CLEARKEY_KEY}"
 
           attempt=0
           while [ "$(date +%s)" -lt "$DEADLINE" ]; do
@@ -77,6 +81,9 @@ jobs:
             echo "--- Attempt $attempt | remaining ${remaining}s ---"
 
             ffmpeg -hide_banner -nostdin -loglevel info \
+              -user_agent "$MPD_USER_AGENT" \
+              -headers $'Origin: '"$MPD_ORIGIN"$'\r\n''Referer: '"$MPD_REFERER"$'\r\n' \
+              -cenc_decryption_key "$CLEARKEY_KEY" \
               -re -i "$MPD_URL" \
               -t "$remaining" \
               -c:v libx264 -preset veryfast -tune zerolatency \
@@ -87,7 +94,6 @@ jobs:
               -f flv "$PUSH_URL" \
               || echo "::warning::ffmpeg exited with $? (attempt $attempt)"
 
-            # Backoff: 2s, 4s, 8s, 16s, then 30s cap
             sleep $(( attempt < 5 ? 2**attempt : 30 ))
           done
 
