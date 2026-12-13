@@ -18,39 +18,59 @@ jobs:
     timeout-minutes: 355
 
     steps:
-      - name: Install FFmpeg
+      - name: Install FFmpeg and tools
         run: |
           sudo apt-get update
-          sudo apt-get install -y ffmpeg
+          sudo apt-get install -y ffmpeg xxd
           ffmpeg -version | head -n 1
 
-      - name: Validate secrets
+      - name: Validate and convert secrets
         env:
-          MPD_URL:          ${{ secrets.MPD_URL }}
-          MPD_ORIGIN:       ${{ secrets.MPD_ORIGIN }}
-          MPD_REFERER:      ${{ secrets.MPD_REFERER }}
-          MPD_USER_AGENT:   ${{ secrets.MPD_USER_AGENT }}
-          CLEARKEY_KID:     ${{ secrets.CLEARKEY_KID }}
-          CLEARKEY_KEY:     ${{ secrets.CLEARKEY_KEY }}
-          RTMP_URL:         ${{ secrets.RTMP_URL }}
-          STREAM_KEY:       ${{ secrets.STREAM_KEY }}
+          MPD_URL:        ${{ secrets.MPD_URL }}
+          MPD_ORIGIN:     ${{ secrets.MPD_ORIGIN }}
+          MPD_REFERER:    ${{ secrets.MPD_REFERER }}
+          MPD_USER_AGENT: ${{ secrets.MPD_USER_AGENT }}
+          CLEARKEY_KID:   ${{ secrets.CLEARKEY_KID }}
+          CLEARKEY_KEY:   ${{ secrets.CLEARKEY_KEY }}
+          RTMP_URL:       ${{ secrets.RTMP_URL }}
+          STREAM_KEY:     ${{ secrets.STREAM_KEY }}
         run: |
           set -e
-          for v in MPD_URL MPD_ORIGIN MPD_REFERER MPD_USER_AGENT CLEARKEY_KID CLEARKEY_KEY RTMP_URL STREAM_KEY; do
+
+          for v in MPD_URL MPD_ORIGIN MPD_REFERER MPD_USER_AGENT \
+                   CLEARKEY_KID CLEARKEY_KEY RTMP_URL STREAM_KEY; do
             [ -n "${!v}" ] || { echo "::error::Missing secret: $v"; exit 1; }
           done
 
-          # 去掉 RTMP_URL 末尾可能的斜杠
+          # Convert Base64URL -> hex, but pass through if already 32-char hex
+          to_hex() {
+            local v="$1"
+            if [[ "$v" =~ ^[0-9a-fA-F]{32}$ ]]; then
+              echo "${v,,}"   # already hex, lowercase
+            else
+              echo -n "$v" | tr '_-' '/+' | base64 -d 2>/dev/null | xxd -p -c 256
+            fi
+          }
+
+          KEY_HEX=$(to_hex "$CLEARKEY_KEY")
+          KID_HEX=$(to_hex "$CLEARKEY_KID")
+
+          [[ "$KEY_HEX" =~ ^[0-9a-f]{32}$ ]] || { echo "::error::CLEARKEY_KEY could not be converted to 32-hex (got '$KEY_HEX', len=${#KEY_HEX})"; exit 1; }
+          [[ "$KID_HEX" =~ ^[0-9a-f]{32}$ ]] || { echo "::error::CLEARKEY_KID could not be converted to 32-hex (got '$KID_HEX', len=${#KID_HEX})"; exit 1; }
+
+          echo "KEY_HEX=$KEY_HEX"
+          echo "KID_HEX=$KID_HEX"
+
           SERVER="${RTMP_URL%/}"
 
           {
             echo "SERVER=$SERVER"
             echo "STREAM_KEY=$STREAM_KEY"
-            echo "CLEARKEY_KID=$CLEARKEY_KID"
-            echo "CLEARKEY_KEY=$CLEARKEY_KEY"
+            echo "KEY_HEX=$KEY_HEX"
+            echo "KID_HEX=$KID_HEX"
           } >> "$GITHUB_ENV"
 
-          echo "All required secrets present."
+          echo "All required secrets present and ClearKey converted."
 
       - name: Go live (auto-restart loop)
         env:
@@ -65,14 +85,12 @@ jobs:
           PUSH_URL="${SERVER}/${STREAM_KEY}"
           DEADLINE=$(( $(date +%s) + MAX_MIN * 60 ))
 
+          # Build header string with real CRLF separators
+          HEADER_STR=$(printf 'Origin: %s\r\nReferer: %s\r\n' "$MPD_ORIGIN" "$MPD_REFERER")
+
           echo "::notice::Going live until $(date -d @${DEADLINE} -u '+%H:%M UTC')"
           echo "Pushing to: ${SERVER}/****"
-
-          # ClearKey 的 KID 与 KEY 拼成 ffmpeg 需要的格式（两者均为 hex）
-          # ffmpeg dash demuxer 的 cenc_decryption_key 只接受 key 本身
-          # KID 用来标识，但实际解密只需要 key
-          echo "Using ClearKey KID length: ${#CLEARKEY_KID}"
-          echo "Using ClearKey KEY length: ${#CLEARKEY_KEY}"
+          echo "Using ClearKey KEY (hex, len ${#KEY_HEX}) and KID (hex, len ${#KID_HEX})"
 
           attempt=0
           while [ "$(date +%s)" -lt "$DEADLINE" ]; do
@@ -82,8 +100,8 @@ jobs:
 
             ffmpeg -hide_banner -nostdin -loglevel info \
               -user_agent "$MPD_USER_AGENT" \
-              -headers $'Origin: '"$MPD_ORIGIN"$'\r\n''Referer: '"$MPD_REFERER"$'\r\n' \
-              -cenc_decryption_key "$CLEARKEY_KEY" \
+              -headers "$HEADER_STR" \
+              -cenc_decryption_key "$KEY_HEX" \
               -re -i "$MPD_URL" \
               -t "$remaining" \
               -c:v libx264 -preset veryfast -tune zerolatency \
