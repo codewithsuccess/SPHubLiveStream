@@ -1,4 +1,3 @@
-```yaml
 name: M3U8 to SSH101 Live
 
 on:
@@ -71,4 +70,3 @@ jobs:
             -b:a 96k \
             -ar 44100 \
             -f flv "$DEST"
-```
