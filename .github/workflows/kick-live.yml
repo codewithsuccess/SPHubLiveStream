@@ -1,4 +1,5 @@
-name: M3U8 to Kick Live
+
+name: SPHub M3U8 to Kick Live
 
 on:
   workflow_dispatch:
@@ -14,31 +15,99 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y ffmpeg
 
-      - name: Start Kick Stream
+      - name: Validate Configuration
         env:
           M3U8_URL: ${{ secrets.M3U8_URL }}
           RTMP_URL: ${{ secrets.RTMP_URL }}
           STREAM_KEY: ${{ secrets.STREAM_KEY }}
         run: |
           set -euo pipefail
+
+          [ -n "$M3U8_URL" ] || {
+            echo "ERROR: M3U8_URL is missing"
+            exit 1
+          }
+
+          [ -n "$RTMP_URL" ] || {
+            echo "ERROR: RTMP_URL is missing"
+            exit 1
+          }
+
+          [ -n "$STREAM_KEY" ] || {
+            echo "ERROR: STREAM_KEY is missing"
+            exit 1
+          }
+
+          case "$RTMP_URL" in
+            rtmps://*) echo "RTMPS destination configured" ;;
+            *) echo "ERROR: Expected an RTMPS URL"; exit 1 ;;
+          esac
+
+          echo "Configuration validated."
+
+      - name: Start Kick Livestream
+        env:
+          M3U8_URL: ${{ secrets.M3U8_URL }}
+          RTMP_URL: ${{ secrets.RTMP_URL }}
+          STREAM_KEY: ${{ secrets.STREAM_KEY }}
+
+        run: |
+          set -uo pipefail
+
           DEST="${RTMP_URL%/}/${STREAM_KEY#/}"
 
-          ffmpeg -hide_banner -loglevel info \
-            -rw_timeout 15000000 \
-            -i "$M3U8_URL" \
-            -map 0:v:0 \
-            -map '0:a:0?' \
-            -c:v libx264 \
-            -preset veryfast \
-            -tune zerolatency \
-            -pix_fmt yuv420p \
-            -r 25 \
-            -b:v 2500k \
-            -maxrate 2500k \
-            -bufsize 5000k \
-            -g 50 \
-            -c:a aac \
-            -b:a 128k \
-            -ar 48000 \
-            -ac 2 \
-            -f flv "$DEST"
+          echo "Starting SPHub Kick Livestream..."
+
+          ATTEMPT=0
+          MAX_ATTEMPTS=10
+
+          while [ "$ATTEMPT" -lt "$MAX_ATTEMPTS" ]; do
+
+            ATTEMPT=$((ATTEMPT + 1))
+
+            echo "Starting FFmpeg attempt $ATTEMPT/$MAX_ATTEMPTS"
+
+            ffmpeg -hide_banner -loglevel info \
+              -rw_timeout 15000000 \
+              -reconnect 1 \
+              -reconnect_streamed 1 \
+              -reconnect_delay_max 10 \
+              -i "$M3U8_URL" \
+              -map 0:v:0 \
+              -map '0:a:0?' \
+              -c:v libx264 \
+              -preset veryfast \
+              -tune zerolatency \
+              -pix_fmt yuv420p \
+              -r 25 \
+              -b:v 2500k \
+              -minrate 2500k \
+              -maxrate 2500k \
+              -bufsize 5000k \
+              -g 50 \
+              -keyint_min 50 \
+              -sc_threshold 0 \
+              -c:a aac \
+              -b:a 128k \
+              -ar 48000 \
+              -ac 2 \
+              -f flv "$DEST"
+
+            EXIT_CODE=$?
+
+            echo "FFmpeg exited with code: $EXIT_CODE"
+
+            if [ "$EXIT_CODE" -eq 0 ]; then
+              echo "FFmpeg completed successfully."
+              exit 0
+            fi
+
+            if [ "$ATTEMPT" -ge "$MAX_ATTEMPTS" ]; then
+              echo "Maximum retry attempts reached."
+              exit "$EXIT_CODE"
+            fi
+
+            echo "Restarting stream in 10 seconds..."
+            sleep 10
+
+          done
