@@ -1,3 +1,4 @@
+
 name: M3U8 to SSH101 Live
 
 on:
@@ -45,7 +46,6 @@ jobs:
           echo "Starting FFmpeg..."
           echo "RTMP server: ${RTMP_URL}"
           echo "Publishing point is configured."
-          echo "Destination: [hidden for security]"
 
           ffmpeg -hide_banner -loglevel info \
             -rw_timeout 15000000 \
@@ -56,16 +56,16 @@ jobs:
             -map 0:v:0 \
             -map '0:a:0?' \
             -c:v libx264 \
-            -preset ultrafast \
+            -preset veryfast \
             -tune zerolatency \
-            -b:v 3000k \
-            -maxrate 3000k \
-            -bufsize 6000k \
+            -b:v 4000k \
+            -maxrate 4000k \
+            -bufsize 8000k \
             -pix_fmt yuv420p \
-            -r 30 \
             -g 60 \
             -keyint_min 60 \
             -sc_threshold 0 \
+            -force_key_frames "expr:gte(t,n_forced*2)" \
             -c:a aac \
             -b:a 128k \
             -ar 44100 \
