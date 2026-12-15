@@ -131,14 +131,15 @@ jobs:
 
           echo "Inspecting DASH video representations..."
 
-          ffprobe \
-            -v error \
-            -user_agent "$MPD_USER_AGENT" \
-            -headers "$HEADER_STR" \
-            -cenc_decryption_key "$KEY_HEX" \
-            -show_entries stream=index,codec_type,width,height,bit_rate \
-            -of json \
-            "$MPD_URL" > probe.json
+          ffprobe -v warning \
+          -user_agent "$MPD_USER_AGENT" \
+          -headers "$HEADER_STR" \
+          -cenc_decryption_key "$KEY_HEX" \
+          -probesize 50M \
+          -analyzeduration 30M \
+          -show_entries stream=index,codec_type,width,height,bit_rate \
+          -of json \
+          "$MPD_URL" > probe.json
 
           echo "Available video streams:"
 
