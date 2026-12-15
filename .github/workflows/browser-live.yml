@@ -1,4 +1,4 @@
-name: Live Restream DASH (ClearKey) to RTMP
+name: Live Restream DASH (ClearKey) to RTMP With Logo
 
 on:
   workflow_dispatch:
