@@ -1,4 +1,4 @@
-name: Live Restream DASH (ClearKey) to RTMP With Logo
+name: Live Restream DASH (ClearKey) to RTMP
 
 on:
   workflow_dispatch:
@@ -89,7 +89,6 @@ jobs:
 
           echo "::notice::Going live until $(date -d @${DEADLINE} -u '+%H:%M UTC')"
           echo "Pushing to: ${SERVER}/****"
-          echo "Using ClearKey KEY (hex, len ${#KEY_HEX}) and KID (hex, len ${#KID_HEX})"
 
           attempt=0
           while [ "$(date +%s)" -lt "$DEADLINE" ]; do
@@ -102,8 +101,8 @@ jobs:
               -headers "$HEADER_STR" \
               -cenc_decryption_key "$KEY_HEX" \
               -re -i "$MPD_URL" \
-              -loop 1 -framerate 1 -i "$LOGO" \
-              -filter_complex "[1:v]scale=-1:ih*0.10,format=rgba[logo];[0:v][logo]overlay=W-w-24:24:format=yuv420:eof_action=pass[v]" \
+              -i "$LOGO" \
+              -filter_complex "[1:v]scale=-1:ih*0.10,format=yuva420p[logo];[0:v][logo]overlay=W-w-24:24:format=yuv420:eof_action=repeat[v]" \
               -map "[v]" -map 0:a? \
               -t "$remaining" \
               -c:v libx264 -preset veryfast -tune zerolatency \
