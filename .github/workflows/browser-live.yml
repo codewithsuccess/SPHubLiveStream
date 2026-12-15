@@ -1,11 +1,10 @@
-
-name: SPHub Auto Quality DASH to SSH101
+name: Live Restream DASH (ClearKey) to RTMP With Logo
 
 on:
   workflow_dispatch:
     inputs:
       max_minutes:
-        description: 'Maximum live duration in minutes (max 350)'
+        description: 'Max live duration in minutes (max 350)'
         required: false
         default: '350'
 
@@ -25,309 +24,94 @@ jobs:
       - name: Install FFmpeg and tools
         run: |
           sudo apt-get update
-          sudo apt-get install -y ffmpeg xxd jq
+          sudo apt-get install -y ffmpeg xxd
           ffmpeg -version | head -n 1
-          ffprobe -version | head -n 1
 
-      - name: Verify logo
+      - name: Verify logo exists
         run: |
           LOGO="logo-sphub live stream.png"
+          [ -s "$LOGO" ] || { echo "::error::logo file not found: $LOGO"; ls -la; exit 1; }
+          echo "Logo size: $(stat -c%s "$LOGO") bytes"
 
-          if [ ! -s "$LOGO" ]; then
-            echo "::error::Logo file not found: $LOGO"
-            ls -la
-            exit 1
-          fi
-
-          echo "Logo file verified."
-
-      - name: Validate secrets
+      - name: Validate and convert secrets
         env:
-          MPD_URL: ${{ secrets.MPD_URL }}
-          MPD_ORIGIN: ${{ secrets.MPD_ORIGIN }}
-          MPD_REFERER: ${{ secrets.MPD_REFERER }}
+          MPD_URL:        ${{ secrets.MPD_URL }}
+          MPD_ORIGIN:     ${{ secrets.MPD_ORIGIN }}
+          MPD_REFERER:    ${{ secrets.MPD_REFERER }}
           MPD_USER_AGENT: ${{ secrets.MPD_USER_AGENT }}
-          CLEARKEY_KID: ${{ secrets.CLEARKEY_KID }}
-          CLEARKEY_KEY: ${{ secrets.CLEARKEY_KEY }}
-          RTMP_URL: ${{ secrets.RTMP_URL }}
-          STREAM_KEY: ${{ secrets.STREAM_KEY }}
-
+          CLEARKEY_KID:   ${{ secrets.CLEARKEY_KID }}
+          CLEARKEY_KEY:   ${{ secrets.CLEARKEY_KEY }}
+          RTMP_URL:       ${{ secrets.RTMP_URL }}
+          STREAM_KEY:     ${{ secrets.STREAM_KEY }}
         run: |
-          set -euo pipefail
-
+          set -e
           for v in MPD_URL MPD_ORIGIN MPD_REFERER MPD_USER_AGENT \
                    CLEARKEY_KID CLEARKEY_KEY RTMP_URL STREAM_KEY; do
-            if [ -z "${!v}" ]; then
-              echo "::error::Missing secret: $v"
-              exit 1
-            fi
+            [ -n "${!v}" ] || { echo "::error::Missing secret: $v"; exit 1; }
           done
 
           to_hex() {
             local v="$1"
-
             if [[ "$v" =~ ^[0-9a-fA-F]{32}$ ]]; then
-              printf '%s' "${v,,}"
-              return
+              echo "${v,,}"
+            else
+              echo -n "$v" | tr '_-' '/+' | base64 -d 2>/dev/null | xxd -p -c 256
             fi
-
-            v="${v//-/+}"
-            v="${v//_/\/}"
-
-            case $((${#v} % 4)) in
-              0) ;;
-              2) v="${v}==" ;;
-              3) v="${v}=" ;;
-              1) return 1 ;;
-            esac
-
-            printf '%s' "$v" |
-              base64 -d 2>/dev/null |
-              xxd -p -c 256 |
-              tr -d '\n' |
-              tr 'A-F' 'a-f'
           }
-
-          KEY_HEX="$(to_hex "$CLEARKEY_KEY")"
-          KID_HEX="$(to_hex "$CLEARKEY_KID")"
-
-          if [[ ! "$KEY_HEX" =~ ^[0-9a-f]{32}$ ]]; then
-            echo "::error::Invalid ClearKey key format"
-            exit 1
-          fi
-
-          if [[ ! "$KID_HEX" =~ ^[0-9a-f]{32}$ ]]; then
-            echo "::error::Invalid ClearKey KID format"
-            exit 1
-          fi
-
-          # Prevent derived secrets from appearing in logs.
-          echo "::add-mask::$KEY_HEX"
-          echo "::add-mask::$KID_HEX"
-          echo "::add-mask::$STREAM_KEY"
+          KEY_HEX=$(to_hex "$CLEARKEY_KEY")
+          KID_HEX=$(to_hex "$CLEARKEY_KID")
+          [[ "$KEY_HEX" =~ ^[0-9a-f]{32}$ ]] || { echo "::error::CLEARKEY_KEY bad: '$KEY_HEX'"; exit 1; }
+          [[ "$KID_HEX" =~ ^[0-9a-f]{32}$ ]] || { echo "::error::CLEARKEY_KID bad: '$KID_HEX'"; exit 1; }
 
           SERVER="${RTMP_URL%/}"
-
           {
             echo "SERVER=$SERVER"
             echo "STREAM_KEY=$STREAM_KEY"
             echo "KEY_HEX=$KEY_HEX"
+            echo "KID_HEX=$KID_HEX"
           } >> "$GITHUB_ENV"
+          echo "Secrets OK. KEY_HEX=$KEY_HEX"
 
-          echo "Required secrets validated."
-
-      - name: Detect best available video stream
+      - name: Go live (auto-restart loop, with logo overlay)
         env:
-          MPD_URL: ${{ secrets.MPD_URL }}
-          MPD_ORIGIN: ${{ secrets.MPD_ORIGIN }}
-          MPD_REFERER: ${{ secrets.MPD_REFERER }}
+          MPD_URL:        ${{ secrets.MPD_URL }}
+          MPD_ORIGIN:     ${{ secrets.MPD_ORIGIN }}
+          MPD_REFERER:    ${{ secrets.MPD_REFERER }}
           MPD_USER_AGENT: ${{ secrets.MPD_USER_AGENT }}
-
-        run: |
-          set -euo pipefail
-
-          HEADER_STR=$(printf 'Origin: %s\r\nReferer: %s\r\n' \
-            "$MPD_ORIGIN" "$MPD_REFERER")
-
-          echo "Inspecting available video streams..."
-
-          timeout 35s ffprobe \
-            -v error \
-            -user_agent "$MPD_USER_AGENT" \
-            -headers "$HEADER_STR" \
-            -cenc_decryption_key "$KEY_HEX" \
-            -read_intervals "%+2" \
-            -i "$MPD_URL" \
-            -select_streams v \
-            -show_entries stream=index,codec_name,width,height,r_frame_rate,bit_rate \
-            -of json > probe.json
-
-          VIDEO_INFO=$(jq -r '
-            [.streams[] | select(.codec_type == "video")]
-            | sort_by((.width // 0) * (.height // 0))
-            | last
-            | if . == null then empty else
-              [
-                .index,
-                .width,
-                .height,
-                .r_frame_rate,
-                .codec_name
-              ] | @tsv end
-          ' probe.json)
-
-          if [ -z "$VIDEO_INFO" ]; then
-            echo "::error::No video stream detected in MPD."
-            cat probe.json
-            exit 1
-          fi
-
-          IFS=$'\t' read -r VIDEO_INDEX WIDTH HEIGHT FRAME_RATE CODEC <<< "$VIDEO_INFO"
-
-          if ! [[ "$VIDEO_INDEX" =~ ^[0-9]+$ ]] ||
-             ! [[ "$WIDTH" =~ ^[0-9]+$ ]] ||
-             ! [[ "$HEIGHT" =~ ^[0-9]+$ ]]; then
-            echo "::error::Could not detect valid video dimensions."
-            exit 1
-          fi
-
-          FPS=$(awk -F/ '
-            NF == 2 && $2 > 0 {
-              printf "%.3f", $1 / $2
-              found = 1
-            }
-            END {
-              if (!found) print "30"
-            }
-          ' <<< "$FRAME_RATE")
-
-          GOP=$(awk -v fps="$FPS" '
-            BEGIN {
-              g = int(fps * 2 + 0.5)
-              if (g < 1) g = 60
-              print g
-            }
-          ')
-
-          # Select bitrate according to detected source height.
-          if [ "$HEIGHT" -le 288 ]; then
-            BITRATE=600
-          elif [ "$HEIGHT" -le 360 ]; then
-            BITRATE=1000
-          elif [ "$HEIGHT" -le 480 ]; then
-            BITRATE=1800
-          elif [ "$HEIGHT" -le 576 ]; then
-            BITRATE=2500
-          elif [ "$HEIGHT" -le 720 ]; then
-            BITRATE=4000
-          elif [ "$HEIGHT" -le 1080 ]; then
-            BITRATE=6500
-          else
-            BITRATE=9000
-          fi
-
-          # Use a faster preset at higher resolutions.
-          if [ "$HEIGHT" -le 576 ]; then
-            PRESET="veryfast"
-          else
-            PRESET="superfast"
-          fi
-
-          MAXRATE="$BITRATE"
-          BUFSIZE=$((BITRATE * 2))
-
-          {
-            echo "VIDEO_INDEX=$VIDEO_INDEX"
-            echo "VIDEO_WIDTH=$WIDTH"
-            echo "VIDEO_HEIGHT=$HEIGHT"
-            echo "VIDEO_FPS=$FPS"
-            echo "VIDEO_CODEC=$CODEC"
-            echo "VIDEO_GOP=$GOP"
-            echo "VIDEO_BITRATE=$BITRATE"
-            echo "VIDEO_MAXRATE=$MAXRATE"
-            echo "VIDEO_BUFSIZE=$BUFSIZE"
-            echo "VIDEO_PRESET=$PRESET"
-          } >> "$GITHUB_ENV"
-
-          echo "--------------------------------"
-          echo "Automatic quality detection"
-          echo "Resolution: ${WIDTH}x${HEIGHT}"
-          echo "Codec: $CODEC"
-          echo "Frame rate: $FPS"
-          echo "GOP: $GOP"
-          echo "Video bitrate: ${BITRATE} kbps"
-          echo "Encoder preset: $PRESET"
-          echo "Selected video stream: $VIDEO_INDEX"
-          echo "--------------------------------"
-
-      - name: Start SPHub live stream
-        env:
-          MPD_URL: ${{ secrets.MPD_URL }}
-          MPD_ORIGIN: ${{ secrets.MPD_ORIGIN }}
-          MPD_REFERER: ${{ secrets.MPD_REFERER }}
-          MPD_USER_AGENT: ${{ secrets.MPD_USER_AGENT }}
-          MAX_MIN: ${{ github.event.inputs.max_minutes }}
-          LOGO: logo-sphub live stream.png
-
+          MAX_MIN:        ${{ github.event.inputs.max_minutes }}
+          LOGO:           logo-sphub live stream.png
         run: |
           set -uo pipefail
-
-          MAX_MIN="${MAX_MIN:-350}"
-
-          if ! [[ "$MAX_MIN" =~ ^[0-9]+$ ]] ||
-             [ "$MAX_MIN" -lt 1 ] ||
-             [ "$MAX_MIN" -gt 350 ]; then
-            echo "::error::max_minutes must be between 1 and 350."
-            exit 1
-          fi
-
-          PUSH_URL="${SERVER}/${STREAM_KEY#/}"
-
+          PUSH_URL="${SERVER}/${STREAM_KEY}"
           DEADLINE=$(( $(date +%s) + MAX_MIN * 60 ))
+          HEADER_STR=$(printf 'Origin: %s\r\nReferer: %s\r\n' "$MPD_ORIGIN" "$MPD_REFERER")
 
-          HEADER_STR=$(printf 'Origin: %s\r\nReferer: %s\r\n' \
-            "$MPD_ORIGIN" "$MPD_REFERER")
-
-          echo "SPHub automatic-quality streaming started."
-          echo "Selected resolution: ${VIDEO_WIDTH}x${VIDEO_HEIGHT}"
-          echo "Selected bitrate: ${VIDEO_BITRATE} kbps"
-          echo "Encoder: ${VIDEO_PRESET}"
-          echo "Publishing to SSH101."
+          echo "::notice::Going live until $(date -d @${DEADLINE} -u '+%H:%M UTC')"
+          echo "Pushing to: ${SERVER}/****"
 
           attempt=0
-
           while [ "$(date +%s)" -lt "$DEADLINE" ]; do
-
             attempt=$((attempt + 1))
             remaining=$(( DEADLINE - $(date +%s) ))
-
-            echo "--------------------------------"
-            echo "Attempt: $attempt"
-            echo "Remaining: ${remaining}s"
-            echo "--------------------------------"
+            echo "--- Attempt $attempt | remaining ${remaining}s ---"
 
             ffmpeg -hide_banner -nostdin -loglevel info \
               -user_agent "$MPD_USER_AGENT" \
               -headers "$HEADER_STR" \
               -cenc_decryption_key "$KEY_HEX" \
-              -i "$MPD_URL" \
+              -re -i "$MPD_URL" \
               -loop 1 -i "$LOGO" \
-              -filter_complex \
-              "[0:${VIDEO_INDEX}]scale=trunc(iw/2)*2:trunc(ih/2)*2[base];[1:v]scale=150:-1[logo];[base][logo]overlay=W-w-24:24:format=auto[v]" \
-              -map "[v]" \
-              -map 0:a:0? \
+              -filter_complex "[0:v]scale=1280:720:force_original_aspect_ratio=decrease,pad=1280:720:(ow-iw)/2:(oh-ih)/2[v0];[1:v]scale=150:-1[logo];[v0][logo]overlay=W-w-24:24:format=auto[v]" \
+              -map "[v]" -map 0:a? \
               -t "$remaining" \
-              -c:v libx264 \
-              -preset "$VIDEO_PRESET" \
-              -tune zerolatency \
-              -b:v "${VIDEO_BITRATE}k" \
-              -maxrate "${VIDEO_MAXRATE}k" \
-              -bufsize "${VIDEO_BUFSIZE}k" \
-              -g "$VIDEO_GOP" \
-              -keyint_min "$VIDEO_GOP" \
-              -sc_threshold 0 \
+              -c:v libx264 -preset veryfast -tune zerolatency \
+              -b:v 3500k -maxrate 3500k -bufsize 7000k \
+              -g 60 -keyint_min 60 -sc_threshold 0 \
               -pix_fmt yuv420p \
-              -c:a aac \
-              -b:a 128k \
-              -ar 44100 \
-              -f flv "$PUSH_URL"
+              -c:a aac -b:a 128k -ar 44100 \
+              -f flv "$PUSH_URL" \
+              || echo "::warning::ffmpeg exited with $? (attempt $attempt)"
 
-            EXIT_CODE=$?
-
-            echo "FFmpeg exited with code: $EXIT_CODE"
-
-            if [ "$(date +%s)" -ge "$DEADLINE" ]; then
-              break
-            fi
-
-            echo "::warning::Stream stopped. Restarting..."
-
-            if [ "$attempt" -lt 5 ]; then
-              sleep $((2 ** attempt))
-            else
-              sleep 30
-            fi
-
+            sleep $(( attempt < 5 ? 2**attempt : 30 ))
           done
-
-          echo "SPHub live session finished."
+          echo "::notice::Live session finished after ${attempt} attempts"
