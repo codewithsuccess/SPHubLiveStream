@@ -30,7 +30,7 @@ jobs:
 
       - name: Detect highest available video quality
         env:
-          DASH_URL: ${{ secrets.DASH_URL }}
+          DASH_URL: ${{ secrets.MPD_URL }}
         run: |
           set -euo pipefail
 
@@ -69,8 +69,9 @@ jobs:
 
       - name: Start SPHub livestream
         env:
-          DASH_URL: ${{ secrets.DASH_URL }}
+          DASH_URL: ${{ secrets.MPD_URL }}
           RTMP_URL: ${{ secrets.RTMP_URL }}
+          STREAM_KEY: ${{ secrets.STREAM_KEY }}
         run: |
           set -euo pipefail
 
