@@ -1,0 +1,110 @@
+
+name: SPHub DASH to RTMP
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  stream:
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install FFmpeg
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ffmpeg jq
+
+      - name: Check logo
+        run: |
+          test -f assets/logo.png || {
+            echo "ERROR: assets/logo.png not found"
+            exit 1
+          }
+
+      - name: Detect highest available video quality
+        env:
+          DASH_URL: ${{ secrets.DASH_URL }}
+        run: |
+          set -euo pipefail
+
+          if [ -z "$DASH_URL" ]; then
+            echo "DASH_URL secret is missing"
+            exit 1
+          fi
+
+          ffprobe \
+            -v error \
+            -show_streams \
+            -of json \
+            "$DASH_URL" > streams.json
+
+          VIDEO_INDEX=$(jq -r '
+            [.streams[]
+              | select(.codec_type == "video")
+              | select(.width != null and .height != null)]
+            | sort_by((.width * .height), (.bit_rate // 0))
+            | last
+            | .index // empty
+          ' streams.json)
+
+          if [ -z "$VIDEO_INDEX" ]; then
+            echo "No video representation found"
+            exit 1
+          fi
+
+          jq -r --argjson idx "$VIDEO_INDEX" '
+            .streams[]
+            | select(.index == $idx)
+            | "Selected resolution: \(.width)x\(.height)"
+          ' streams.json
+
+          echo "VIDEO_INDEX=$VIDEO_INDEX" >> "$GITHUB_ENV"
+
+      - name: Start SPHub livestream
+        env:
+          DASH_URL: ${{ secrets.DASH_URL }}
+          RTMP_URL: ${{ secrets.RTMP_URL }}
+        run: |
+          set -euo pipefail
+
+          if [ -z "$RTMP_URL" ]; then
+            echo "RTMP_URL secret is missing"
+            exit 1
+          fi
+
+          echo "Starting SPHub DASH livestream..."
+          echo "Selected video stream index: $VIDEO_INDEX"
+
+          ffmpeg \
+            -hide_banner \
+            -loglevel info \
+            -stats_period 10 \
+            -rw_timeout 15000000 \
+            -i "$DASH_URL" \
+            -loop 1 \
+            -framerate 25 \
+            -i assets/logo.png \
+            -filter_complex \
+            "[0:${VIDEO_INDEX}]setsar=1[base];[1:v]scale=160:-1[logo];[base][logo]overlay=W-w-24:H-h-24:format=auto[vout]" \
+            -map "[vout]" \
+            -map "0:a:0?" \
+            -c:v libx264 \
+            -preset ultrafast \
+            -tune zerolatency \
+            -threads 0 \
+            -pix_fmt yuv420p \
+            -b:v 6000k \
+            -maxrate 6500k \
+            -bufsize 12000k \
+            -c:a aac \
+            -b:a 128k \
+            -ar 48000 \
+            -f flv \
+            "$RTMP_URL"
