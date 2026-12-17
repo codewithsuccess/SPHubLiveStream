@@ -111,7 +111,6 @@ jobs:
             exit 1
           fi
 
-          # Also grab resolution so we can scale the logo & pick a realistic bitrate
           read -r VID_W VID_H < <(jq -r --argjson idx "$VIDEO_INDEX" '
             .streams[] | select(.index == $idx) | "\(.width) \(.height)"
           ' streams.json)
@@ -145,10 +144,6 @@ jobs:
           HEADER_STR=$(printf 'Origin: %s\r\nReferer: %s\r\n' "$MPD_ORIGIN" "$MPD_REFERER")
 
           # ---- Pick realistic encoder settings based on source resolution ----
-          # 2 vCPU GitHub runner ceiling with logo overlay + x264:
-          #   1080p -> superfast, ~4 Mbps  (keeps speed >= 1)
-          #   720p  -> superfast, ~2.5 Mbps
-          #   <=480p -> veryfast, ~1.5 Mbps
           if [ "${VID_H:-0}" -ge 1000 ]; then
             PRESET=superfast; VBIT=4000k; VMAX=4500k; VBUF=8000k; FPS=25
             LOGO_W=140
@@ -163,18 +158,16 @@ jobs:
           echo "::notice::Source ${VID_W}x${VID_H} -> preset=${PRESET} bitrate=${VBIT} fps=${FPS} logo_w=${LOGO_W}"
 
           # ---- Pre-render logo once at the right size + pixel format ----
-          # This removes per-frame scaling and format negotiation from the live loop.
           ffmpeg -hide_banner -loglevel error -y \
             -i logo.png \
             -vf "scale=${LOGO_W}:-1,format=rgba" \
             /tmp/logo_scaled.png
 
           # ---- Write the filter graph to a file ----
-          # Force identical timescale & SAR on both inputs before overlay so the
-          # blend happens in yuv420p with zero re-negotiation per frame.
+          # overlay's `format` option accepts yuv420 (not yuv420p).
           cat > /tmp/filter.txt <<EOF
           [0:${VIDEO_INDEX}]setsar=1,fps=${FPS}[v0];
-          [v0][1:v]overlay=W-w-24:24:format=yuv420p:shortest=1[v]
+          [v0][1:v]overlay=W-w-24:24:format=yuv420:shortest=1[v]
           EOF
 
           echo "::notice::Going live until $(date -d @${DEADLINE} -u '+%H:%M UTC')"
@@ -187,10 +180,6 @@ jobs:
             remaining=$(( DEADLINE - $(date +%s) ))
             echo "--- Attempt $attempt | remaining ${remaining}s ---"
 
-            # -filter_threads 1  -> overlay doesn't steal cores from x264
-            # -threads 2         -> x264 uses both vCPUs
-            # -vsync cfr -r FPS  -> locked output rate, no burst catch-up
-            # reconnect flags    -> stop the 156s DASH drift / senc re-probing
             ffmpeg -hide_banner -nostdin -loglevel info \
               -user_agent "$MPD_USER_AGENT" \
               -headers "$HEADER_STR" \
@@ -202,10 +191,10 @@ jobs:
               -re -i "$MPD_URL" \
               -loop 1 -framerate ${FPS} -i /tmp/logo_scaled.png \
               -filter_threads 1 \
-              -filter_complex_script /tmp/filter.txt \
+              -/filter_complex /tmp/filter.txt \
               -map "[v]" -map 0:a? \
               -t "$remaining" \
-              -vsync cfr -r ${FPS} \
+              -fps_mode cfr -r ${FPS} \
               -c:v libx264 -preset ${PRESET} -tune zerolatency -threads 2 \
               -b:v ${VBIT} -maxrate ${VMAX} -bufsize ${VBUF} \
               -g $((FPS*2)) -keyint_min $((FPS*2)) -sc_threshold 0 \
