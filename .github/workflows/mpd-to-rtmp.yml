@@ -1,4 +1,4 @@
-name: Live Restream DASH (ClearKey) to RTMP
+name: Live Restream DASH (ClearKey) to RTMP With Logo
 
 on:
   workflow_dispatch:
@@ -12,17 +12,28 @@ concurrency:
   group: live-restream
   cancel-in-progress: true
 
+permissions:
+  contents: read
+
 jobs:
   live:
     runs-on: ubuntu-latest
     timeout-minutes: 355
 
     steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
       - name: Install FFmpeg and tools
         run: |
           sudo apt-get update
-          sudo apt-get install -y ffmpeg xxd
+          sudo apt-get install -y ffmpeg xxd jq
           ffmpeg -version | head -n 1
+
+      - name: Verify logo exists
+        run: |
+          [ -s logo.png ] || { echo "::error::logo.png not found"; ls -la; exit 1; }
+          echo "Logo size: $(stat -c%s logo.png) bytes"
 
       - name: Validate and convert secrets
         env:
@@ -36,61 +47,102 @@ jobs:
           STREAM_KEY:     ${{ secrets.STREAM_KEY }}
         run: |
           set -e
-
           for v in MPD_URL MPD_ORIGIN MPD_REFERER MPD_USER_AGENT \
                    CLEARKEY_KID CLEARKEY_KEY RTMP_URL STREAM_KEY; do
             [ -n "${!v}" ] || { echo "::error::Missing secret: $v"; exit 1; }
           done
 
-          # Convert Base64URL -> hex, but pass through if already 32-char hex
           to_hex() {
             local v="$1"
             if [[ "$v" =~ ^[0-9a-fA-F]{32}$ ]]; then
-              echo "${v,,}"   # already hex, lowercase
+              echo "${v,,}"
             else
               echo -n "$v" | tr '_-' '/+' | base64 -d 2>/dev/null | xxd -p -c 256
             fi
           }
-
           KEY_HEX=$(to_hex "$CLEARKEY_KEY")
           KID_HEX=$(to_hex "$CLEARKEY_KID")
-
-          [[ "$KEY_HEX" =~ ^[0-9a-f]{32}$ ]] || { echo "::error::CLEARKEY_KEY could not be converted to 32-hex (got '$KEY_HEX', len=${#KEY_HEX})"; exit 1; }
-          [[ "$KID_HEX" =~ ^[0-9a-f]{32}$ ]] || { echo "::error::CLEARKEY_KID could not be converted to 32-hex (got '$KID_HEX', len=${#KID_HEX})"; exit 1; }
-
-          echo "KEY_HEX=$KEY_HEX"
-          echo "KID_HEX=$KID_HEX"
+          [[ "$KEY_HEX" =~ ^[0-9a-f]{32}$ ]] || { echo "::error::CLEARKEY_KEY bad: '$KEY_HEX'"; exit 1; }
+          [[ "$KID_HEX" =~ ^[0-9a-f]{32}$ ]] || { echo "::error::CLEARKEY_KID bad: '$KID_HEX'"; exit 1; }
 
           SERVER="${RTMP_URL%/}"
-
           {
             echo "SERVER=$SERVER"
             echo "STREAM_KEY=$STREAM_KEY"
             echo "KEY_HEX=$KEY_HEX"
             echo "KID_HEX=$KID_HEX"
           } >> "$GITHUB_ENV"
+          echo "Secrets OK. KEY_HEX=$KEY_HEX"
 
-          echo "All required secrets present and ClearKey converted."
+      - name: Detect highest available video quality
+        env:
+          MPD_URL:        ${{ secrets.MPD_URL }}
+          MPD_ORIGIN:     ${{ secrets.MPD_ORIGIN }}
+          MPD_REFERER:    ${{ secrets.MPD_REFERER }}
+          MPD_USER_AGENT: ${{ secrets.MPD_USER_AGENT }}
+          KEY_HEX:        ${{ env.KEY_HEX }}
+        run: |
+          set -euo pipefail
 
-      - name: Go live (auto-restart loop)
+          HEADER_STR=$(printf 'Origin: %s\r\nReferer: %s\r\n' "$MPD_ORIGIN" "$MPD_REFERER")
+
+          ffprobe \
+            -v error \
+            -user_agent "$MPD_USER_AGENT" \
+            -headers "$HEADER_STR" \
+            -cenc_decryption_key "$KEY_HEX" \
+            -show_streams \
+            -of json \
+            "$MPD_URL" > streams.json
+
+          VIDEO_INDEX=$(jq -r '
+            [.streams[]
+              | select(.codec_type == "video")
+              | select(.width != null and .height != null)]
+            | sort_by((.width * .height), (.bit_rate // 0))
+            | last
+            | .index // empty
+          ' streams.json)
+
+          if [ -z "$VIDEO_INDEX" ]; then
+            echo "::error::No video representation found"
+            cat streams.json
+            exit 1
+          fi
+
+          jq -r --argjson idx "$VIDEO_INDEX" '
+            .streams[]
+            | select(.index == $idx)
+            | "Selected resolution: \(.width)x\(.height)  bitrate: \(.bit_rate // "unknown")"
+          ' streams.json
+
+          echo "VIDEO_INDEX=$VIDEO_INDEX" >> "$GITHUB_ENV"
+
+      - name: Go live (auto-restart loop, with logo overlay)
         env:
           MPD_URL:        ${{ secrets.MPD_URL }}
           MPD_ORIGIN:     ${{ secrets.MPD_ORIGIN }}
           MPD_REFERER:    ${{ secrets.MPD_REFERER }}
           MPD_USER_AGENT: ${{ secrets.MPD_USER_AGENT }}
           MAX_MIN:        ${{ github.event.inputs.max_minutes }}
+          VIDEO_INDEX:    ${{ env.VIDEO_INDEX }}
         run: |
           set -uo pipefail
-
           PUSH_URL="${SERVER}/${STREAM_KEY}"
           DEADLINE=$(( $(date +%s) + MAX_MIN * 60 ))
-
-          # Build header string with real CRLF separators
           HEADER_STR=$(printf 'Origin: %s\r\nReferer: %s\r\n' "$MPD_ORIGIN" "$MPD_REFERER")
+
+          # Write the filter graph to a file — no shell quoting problems
+          # [0:VIDEO_INDEX] selects the highest quality video stream chosen above
+          cat > /tmp/filter.txt <<EOF
+          [0:${VIDEO_INDEX}]setsar=1[v0];
+          [1:v]scale=150:-1[logo];
+          [v0][logo]overlay=W-w-24:24:format=auto[v]
+          EOF
 
           echo "::notice::Going live until $(date -d @${DEADLINE} -u '+%H:%M UTC')"
           echo "Pushing to: ${SERVER}/****"
-          echo "Using ClearKey KEY (hex, len ${#KEY_HEX}) and KID (hex, len ${#KID_HEX})"
+          echo "Selected video stream index: ${VIDEO_INDEX}"
 
           attempt=0
           while [ "$(date +%s)" -lt "$DEADLINE" ]; do
@@ -103,16 +155,18 @@ jobs:
               -headers "$HEADER_STR" \
               -cenc_decryption_key "$KEY_HEX" \
               -re -i "$MPD_URL" \
+              -loop 1 -framerate 25 -i logo.png \
+              -filter_complex_script /tmp/filter.txt \
+              -map "[v]" -map 0:a? \
               -t "$remaining" \
-              -c:v libx264 -preset veryfast -tune zerolatency \
-              -b:v 3000k -maxrate 3000k -bufsize 6000k \
+              -c:v libx264 -preset veryfast -tune zerolatency -threads 0 \
+              -b:v 6000k -maxrate 6500k -bufsize 12000k \
               -g 60 -keyint_min 60 -sc_threshold 0 \
               -pix_fmt yuv420p \
-              -c:a aac -b:a 128k -ar 44100 \
+              -c:a aac -b:a 128k -ar 48000 \
               -f flv "$PUSH_URL" \
               || echo "::warning::ffmpeg exited with $? (attempt $attempt)"
 
             sleep $(( attempt < 5 ? 2**attempt : 30 ))
           done
-
           echo "::notice::Live session finished after ${attempt} attempts"
