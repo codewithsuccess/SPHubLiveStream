@@ -145,14 +145,14 @@ jobs:
 
           # ---- Pick realistic encoder settings based on source resolution ----
           if [ "${VID_H:-0}" -ge 1000 ]; then
-            PRESET=superfast; VBIT=4000k; VMAX=4500k; VBUF=8000k; FPS=25
-            LOGO_W=220
+          PRESET=ultrafast; VBIT=3000k; VMAX=3500k; VBUF=6000k; FPS=25
+          LOGO_W=220
           elif [ "${VID_H:-0}" -ge 700 ]; then
-            PRESET=superfast; VBIT=2500k; VMAX=3000k; VBUF=5000k; FPS=25
-            LOGO_W=220
+          PRESET=superfast; VBIT=2000k; VMAX=2500k; VBUF=4000k; FPS=25
+          LOGO_W=160
           else
-            PRESET=veryfast;  VBIT=1500k; VMAX=1800k; VBUF=3000k; FPS=25
-            LOGO_W=220
+          PRESET=veryfast;  VBIT=1500k; VMAX=1800k; VBUF=3000k; FPS=25
+          LOGO_W=120
           fi
 
           echo "::notice::Source ${VID_W}x${VID_H} -> preset=${PRESET} bitrate=${VBIT} fps=${FPS} logo_w=${LOGO_W}"
@@ -167,7 +167,7 @@ jobs:
           # overlay's `format` option accepts yuv420 (not yuv420p).
           cat > /tmp/filter.txt <<EOF
           [0:${VIDEO_INDEX}]setsar=1,fps=${FPS}[v0];
-          [v0][1:v]overlay=W-w-40:H-h-40:format=yuv420:shortest=1[v]
+          [v0][1:v]overlay=W-w-40:40:format=yuv420:shortest=1[v]
           EOF
 
           echo "::notice::Going live until $(date -d @${DEADLINE} -u '+%H:%M UTC')"
