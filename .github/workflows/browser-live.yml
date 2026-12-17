@@ -111,20 +111,31 @@ jobs:
             exit 1
           fi
 
-          read -r VID_W VID_H < <(jq -r --argjson idx "$VIDEO_INDEX" '
-            .streams[] | select(.index == $idx) | "\(.width) \(.height)"
+          read -r VID_W VID_H VID_FPS < <(jq -r --argjson idx "$VIDEO_INDEX" '
+            .streams[] | select(.index == $idx)
+            | "\(.width) \(.height) \(.avg_frame_rate // .r_frame_rate // "25/1")"
           ' streams.json)
+
+          # Convert "30000/1001" or "30/1" or "25" -> integer fps
+          FPS_CALC=$(awk -v r="$VID_FPS" 'BEGIN{
+            n=split(r,a,"/");
+            f = (n==2 && a[2]+0>0) ? a[1]/a[2] : a[1]+0;
+            if (f < 1 || f > 120) f = 25;
+            printf "%d", int(f + 0.5);
+          }')
 
           jq -r --argjson idx "$VIDEO_INDEX" '
             .streams[]
             | select(.index == $idx)
-            | "Selected resolution: \(.width)x\(.height)  bitrate: \(.bit_rate // "unknown")"
+            | "Selected resolution: \(.width)x\(.height)  bitrate: \(.bit_rate // "unknown")  fps: \(.avg_frame_rate // .r_frame_rate // "unknown")"
           ' streams.json
+          echo "Resolved output FPS: $FPS_CALC"
 
           {
             echo "VIDEO_INDEX=$VIDEO_INDEX"
             echo "VID_W=$VID_W"
             echo "VID_H=$VID_H"
+            echo "FPS_CALC=$FPS_CALC"
           } >> "$GITHUB_ENV"
 
       - name: Go live (auto-restart loop, with logo overlay)
@@ -137,25 +148,31 @@ jobs:
           VIDEO_INDEX:    ${{ env.VIDEO_INDEX }}
           VID_W:          ${{ env.VID_W }}
           VID_H:          ${{ env.VID_H }}
+          FPS_CALC:       ${{ env.FPS_CALC }}
         run: |
           set -uo pipefail
           PUSH_URL="${SERVER}/${STREAM_KEY}"
           DEADLINE=$(( $(date +%s) + MAX_MIN * 60 ))
           HEADER_STR=$(printf 'Origin: %s\r\nReferer: %s\r\n' "$MPD_ORIGIN" "$MPD_REFERER")
+          FPS="${FPS_CALC:-25}"
 
           # ---- Pick realistic encoder settings based on source resolution ----
+          # FPS comes from the probe above (source's real frame rate).
           if [ "${VID_H:-0}" -ge 1000 ]; then
-            PRESET=superfast; VBIT=4000k; VMAX=4500k; VBUF=8000k; FPS=25
+            PRESET=superfast; VBIT=4000k; VMAX=4500k; VBUF=8000k
             LOGO_W=140
           elif [ "${VID_H:-0}" -ge 700 ]; then
-            PRESET=superfast; VBIT=2500k; VMAX=3000k; VBUF=5000k; FPS=25
+            PRESET=superfast; VBIT=2500k; VMAX=3000k; VBUF=5000k
             LOGO_W=110
           else
-            PRESET=veryfast;  VBIT=1500k; VMAX=1800k; VBUF=3000k; FPS=25
+            PRESET=veryfast;  VBIT=1500k; VMAX=1800k; VBUF=3000k
             LOGO_W=90
           fi
 
-          echo "::notice::Source ${VID_W}x${VID_H} -> preset=${PRESET} bitrate=${VBIT} fps=${FPS} logo_w=${LOGO_W}"
+          # GOP = 2 seconds at the detected fps (keeps keyframe interval stable)
+          GOP=$((FPS * 2))
+
+          echo "::notice::Source ${VID_W}x${VID_H} @ ${FPS}fps -> preset=${PRESET} bitrate=${VBIT} gop=${GOP} logo_w=${LOGO_W}"
 
           # ---- Pre-render logo once at the right size + pixel format ----
           ffmpeg -hide_banner -loglevel error -y \
@@ -164,7 +181,8 @@ jobs:
             /tmp/logo_scaled.png
 
           # ---- Write the filter graph to a file ----
-          # overlay's `format` option accepts yuv420 (not yuv420p).
+          # Source is normalised to exactly FPS before overlay, so the overlay
+          # sees a constant cadence and CFR output needs zero duplicate frames.
           cat > /tmp/filter.txt <<EOF
           [0:${VIDEO_INDEX}]setsar=1,fps=${FPS}[v0];
           [v0][1:v]overlay=W-w-24:24:format=yuv420:shortest=1[v]
@@ -197,7 +215,7 @@ jobs:
               -fps_mode cfr -r ${FPS} \
               -c:v libx264 -preset ${PRESET} -tune zerolatency -threads 2 \
               -b:v ${VBIT} -maxrate ${VMAX} -bufsize ${VBUF} \
-              -g $((FPS*2)) -keyint_min $((FPS*2)) -sc_threshold 0 \
+              -g ${GOP} -keyint_min ${GOP} -sc_threshold 0 \
               -pix_fmt yuv420p \
               -c:a aac -b:a 128k -ar 48000 \
               -f flv "$PUSH_URL" \
