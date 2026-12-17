@@ -146,13 +146,13 @@ jobs:
           # ---- Pick realistic encoder settings based on source resolution ----
           if [ "${VID_H:-0}" -ge 1000 ]; then
           PRESET=ultrafast; VBIT=3000k; VMAX=3500k; VBUF=6000k; FPS=25
-          LOGO_W=220
+          LOGO_W=300
           elif [ "${VID_H:-0}" -ge 700 ]; then
           PRESET=superfast; VBIT=2000k; VMAX=2500k; VBUF=4000k; FPS=25
-          LOGO_W=160
+          LOGO_W=300
           else
           PRESET=veryfast;  VBIT=1500k; VMAX=1800k; VBUF=3000k; FPS=25
-          LOGO_W=120
+          LOGO_W=300
           fi
 
           echo "::notice::Source ${VID_W}x${VID_H} -> preset=${PRESET} bitrate=${VBIT} fps=${FPS} logo_w=${LOGO_W}"
