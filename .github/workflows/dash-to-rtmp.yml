@@ -23,8 +23,8 @@ jobs:
 
       - name: Check logo
         run: |
-          test -f assets/logo.png || {
-            echo "ERROR: assets/logo.png not found"
+          test -f logo.png || {
+            echo "ERROR: logo.png not found"
             exit 1
           }
 
@@ -90,7 +90,7 @@ jobs:
             -i "$DASH_URL" \
             -loop 1 \
             -framerate 25 \
-            -i assets/logo.png \
+            -i logo.png \
             -filter_complex \
             "[0:${VIDEO_INDEX}]setsar=1[base];[1:v]scale=160:-1[logo];[base][logo]overlay=W-w-24:H-h-24:format=auto[vout]" \
             -map "[vout]" \
