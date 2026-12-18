@@ -1,3 +1,150 @@
+name: Live Restream DASH (ClearKey) to RTMP With Logo
+
+on:
+  workflow_dispatch:
+    inputs:
+      max_minutes:
+        description: 'Max live duration in minutes (max 350)'
+        required: false
+        default: '350'
+
+concurrency:
+  group: live-restream
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  live:
+    runs-on: ubuntu-latest
+    timeout-minutes: 355
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install FFmpeg and tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ffmpeg xxd jq
+          ffmpeg -version | head -n 1
+          nproc
+
+      - name: Verify logo exists
+        run: |
+          [ -s logo.png ] || { echo "::error::logo.png not found"; ls -la; exit 1; }
+          echo "Logo size: $(stat -c%s logo.png) bytes"
+
+      - name: Validate and convert secrets
+        env:
+          MPD_URL:        ${{ secrets.MPD_URL }}
+          MPD_ORIGIN:     ${{ secrets.MPD_ORIGIN }}
+          MPD_REFERER:    ${{ secrets.MPD_REFERER }}
+          MPD_USER_AGENT: ${{ secrets.MPD_USER_AGENT }}
+          CLEARKEY_KID:   ${{ secrets.CLEARKEY_KID }}
+          CLEARKEY_KEY:   ${{ secrets.CLEARKEY_KEY }}
+          RTMP_URL:       ${{ secrets.RTMP_URL }}
+          STREAM_KEY:     ${{ secrets.STREAM_KEY }}
+        run: |
+          set -e
+          for v in MPD_URL MPD_ORIGIN MPD_REFERER MPD_USER_AGENT \
+                   CLEARKEY_KID CLEARKEY_KEY RTMP_URL STREAM_KEY; do
+            [ -n "${!v}" ] || { echo "::error::Missing secret: $v"; exit 1; }
+          done
+
+          to_hex() {
+            local v="$1"
+            if [[ "$v" =~ ^[0-9a-fA-F]{32}$ ]]; then
+              echo "${v,,}"
+            else
+              echo -n "$v" | tr '_-' '/+' | base64 -d 2>/dev/null | xxd -p -c 256
+            fi
+          }
+          KEY_HEX=$(to_hex "$CLEARKEY_KEY")
+          KID_HEX=$(to_hex "$CLEARKEY_KID")
+          [[ "$KEY_HEX" =~ ^[0-9a-f]{32}$ ]] || { echo "::error::CLEARKEY_KEY bad: '$KEY_HEX'"; exit 1; }
+          [[ "$KID_HEX" =~ ^[0-9a-f]{32}$ ]] || { echo "::error::CLEARKEY_KID bad: '$KID_HEX'"; exit 1; }
+
+          SERVER="${RTMP_URL%/}"
+          {
+            echo "SERVER=$SERVER"
+            echo "STREAM_KEY=$STREAM_KEY"
+            echo "KEY_HEX=$KEY_HEX"
+            echo "KID_HEX=$KID_HEX"
+          } >> "$GITHUB_ENV"
+          echo "Secrets OK. KEY_HEX=$KEY_HEX"
+
+      - name: Detect best source video quality (capped at 720p)
+        env:
+          MPD_URL:        ${{ secrets.MPD_URL }}
+          MPD_ORIGIN:     ${{ secrets.MPD_ORIGIN }}
+          MPD_REFERER:    ${{ secrets.MPD_REFERER }}
+          MPD_USER_AGENT: ${{ secrets.MPD_USER_AGENT }}
+          KEY_HEX:        ${{ env.KEY_HEX }}
+        run: |
+          set -euo pipefail
+
+          HEADER_STR=$(printf 'Origin: %s\r\nReferer: %s\r\n' "$MPD_ORIGIN" "$MPD_REFERER")
+
+          ffprobe \
+            -v error \
+            -user_agent "$MPD_USER_AGENT" \
+            -headers "$HEADER_STR" \
+            -cenc_decryption_key "$KEY_HEX" \
+            -show_streams \
+            -of json \
+            "$MPD_URL" > streams.json
+
+          # Pick the best source representation with height <= 720.
+          # Decoding 1080p just to downscale to 720p wastes ~40% decode CPU.
+          # If the MPD has no <=720p rep, fall back to the highest available.
+          VIDEO_INDEX=$(jq -r '
+            [.streams[]
+              | select(.codec_type == "video")
+              | select(.width != null and .height != null)
+              | select(.height <= 720)]
+            | sort_by((.width * .height), (.bit_rate // 0))
+            | last
+            | .index // empty
+          ' streams.json)
+
+          if [ -z "$VIDEO_INDEX" ]; then
+            echo "::warning::No <=720p representation found; falling back to highest available"
+            VIDEO_INDEX=$(jq -r '
+              [.streams[]
+                | select(.codec_type == "video")
+                | select(.width != null and .height != null)]
+              | sort_by((.width * .height), (.bit_rate // 0))
+              | last
+              | .index // empty
+            ' streams.json)
+          fi
+
+          if [ -z "$VIDEO_INDEX" ]; then
+            echo "::error::No video representation found"
+            cat streams.json
+            exit 1
+          fi
+
+          read -r VID_W VID_H SRC_BR < <(jq -r --argjson idx "$VIDEO_INDEX" '
+            .streams[] | select(.index == $idx)
+            | "\(.width) \(.height) \(.bit_rate // 0)"
+          ' streams.json)
+
+          jq -r --argjson idx "$VIDEO_INDEX" '
+            .streams[]
+            | select(.index == $idx)
+            | "Selected SOURCE resolution: \(.width)x\(.height)  source bitrate: \(.bit_rate // "unknown")"
+          ' streams.json
+
+          {
+            echo "VIDEO_INDEX=$VIDEO_INDEX"
+            echo "VID_W=$VID_W"
+            echo "VID_H=$VID_H"
+            echo "SRC_BITRATE=$SRC_BR"
+          } >> "$GITHUB_ENV"
+
       - name: Go live (auto-restart loop, with logo overlay)
         env:
           MPD_URL:        ${{ secrets.MPD_URL }}
@@ -15,25 +162,24 @@
           DEADLINE=$(( $(date +%s) + MAX_MIN * 60 ))
           HEADER_STR=$(printf 'Origin: %s\r\nReferer: %s\r\n' "$MPD_ORIGIN" "$MPD_REFERER")
 
-          # ---- Quality-first manual output table, FPS locked at 25 ----
-          # Rule: output resolution = min(source, 720p). Never upscale, never
-          # scale if source is already <=720p (scaling is CPU work we can skip).
+          # ---- Manual OUTPUT encoder table, FPS locked at 25 ----
+          # Output is capped at 720p. Bitrate is manual (never from MPD).
           FPS=25
-          if [ "${VID_H:-0}" -ge 1000 ]; then
-            # 1080p source -> 720p output. One scale pass, cheap overlay at 720p.
+          if [ "${VID_H:-0}" -ge 720 ]; then
+            # 720p source -> output 720p, no scaling needed.
             OUT_W=1280; OUT_H=720
             VBIT=2500k; VMAX=3000k; VBUF=5000k
-            LOGO_W=180
-          elif [ "${VID_H:-0}" -ge 700 ]; then
-            # 720p source -> NO SCALING. Overlay directly at 720p.
-            OUT_W=${VID_W}; OUT_H=${VID_H}
-            VBIT=2000k; VMAX=2500k; VBUF=4000k
             LOGO_W=160
-          else
-            # SD source -> no scaling.
+          elif [ "${VID_H:-0}" -ge 480 ]; then
+            # 480p-719p source -> keep native resolution.
             OUT_W=${VID_W}; OUT_H=${VID_H}
-            VBIT=1200k; VMAX=1500k; VBUF=2500k
+            VBIT=1500k; VMAX=2000k; VBUF=3000k
             LOGO_W=120
+          else
+            # SD source -> keep native resolution.
+            OUT_W=${VID_W}; OUT_H=${VID_H}
+            VBIT=1000k; VMAX=1300k; VBUF=2000k
+            LOGO_W=100
           fi
 
           echo "::notice::SOURCE ${VID_W}x${VID_H} @ ${SRC_BITRATE} bps"
@@ -45,13 +191,12 @@
             /tmp/logo_scaled.png
 
           # Only insert a scale filter when we actually need to scale.
-          # Skipping scale saves ~10-15% CPU and avoids resampling blur.
           if [ "${OUT_W}" = "${VID_W}" ] && [ "${OUT_H}" = "${VID_H}" ]; then
             FILTER="[0:${VIDEO_INDEX}]setsar=1,fps=${FPS}[v0];[v0][1:v]overlay=W-w-30:30:format=yuv420:eof_action=pass[v]"
           else
             FILTER="[0:${VIDEO_INDEX}]setsar=1,fps=${FPS},scale=${OUT_W}:${OUT_H}:flags=fast_bilinear[v0];[v0][1:v]overlay=W-w-30:30:format=yuv420:eof_action=pass[v]"
           fi
-          echo "$FILTER" > /tmp/filter.txt
+          printf '%s\n' "$FILTER" > /tmp/filter.txt
 
           echo "::notice::Going live until $(date -d @${DEADLINE} -u '+%H:%M UTC')"
           echo "Pushing to: ${SERVER}/****"
