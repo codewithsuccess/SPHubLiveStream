@@ -143,19 +143,23 @@ jobs:
           DEADLINE=$(( $(date +%s) + MAX_MIN * 60 ))
           HEADER_STR=$(printf 'Origin: %s\r\nReferer: %s\r\n' "$MPD_ORIGIN" "$MPD_REFERER")
 
-          # ---- Pick realistic encoder settings based on source resolution ----
+          # ---- Pick realistic encoder settings + output resolution ----
+          # Key idea: scale DOWN before overlay so overlay + x264 work on fewer pixels.
           if [ "${VID_H:-0}" -ge 1000 ]; then
-          PRESET=ultrafast; VBIT=3000k; VMAX=3500k; VBUF=6000k; FPS=25
-          LOGO_W=400
+            PRESET=ultrafast; VBIT=2000k; VMAX=2500k; VBUF=4000k; FPS=20
+            OUT_W=1280; OUT_H=720
+            LOGO_W=200
           elif [ "${VID_H:-0}" -ge 700 ]; then
-          PRESET=superfast; VBIT=2000k; VMAX=2500k; VBUF=4000k; FPS=25
-          LOGO_W=400
+            PRESET=superfast; VBIT=1500k; VMAX=2000k; VBUF=3000k; FPS=20
+            OUT_W=1280; OUT_H=720
+            LOGO_W=180
           else
-          PRESET=veryfast;  VBIT=1500k; VMAX=1800k; VBUF=3000k; FPS=25
-          LOGO_W=400
+            PRESET=veryfast;  VBIT=1000k; VMAX=1500k; VBUF=2000k; FPS=20
+            OUT_W=854;  OUT_H=480
+            LOGO_W=140
           fi
 
-          echo "::notice::Source ${VID_W}x${VID_H} -> preset=${PRESET} bitrate=${VBIT} fps=${FPS} logo_w=${LOGO_W}"
+          echo "::notice::Source ${VID_W}x${VID_H} -> out=${OUT_W}x${OUT_H} preset=${PRESET} bitrate=${VBIT} fps=${FPS} logo_w=${LOGO_W}"
 
           # ---- Pre-render logo once at the right size + pixel format ----
           ffmpeg -hide_banner -loglevel error -y \
@@ -164,9 +168,10 @@ jobs:
             /tmp/logo_scaled.png
 
           # ---- Write the filter graph to a file ----
+          # Scale the source FIRST, then overlay. This is the biggest perf win.
           # overlay's `format` option accepts yuv420 (not yuv420p).
           cat > /tmp/filter.txt <<EOF
-          [0:${VIDEO_INDEX}]setsar=1,fps=${FPS}[v0];
+          [0:${VIDEO_INDEX}]setsar=1,fps=${FPS},scale=${OUT_W}:${OUT_H}:flags=bilinear[v0];
           [v0][1:v]overlay=W-w-40:40:format=yuv420:shortest=1[v]
           EOF
 
@@ -188,7 +193,7 @@ jobs:
               -analyzeduration 5000000 -probesize 5000000 \
               -fflags +genpts+discardcorrupt \
               -avoid_negative_ts make_zero \
-              -re -i "$MPD_URL" \
+              -re -readrate_catchup 1.0 -i "$MPD_URL" \
               -loop 1 -framerate ${FPS} -i /tmp/logo_scaled.png \
               -filter_threads 1 \
               -/filter_complex /tmp/filter.txt \
@@ -196,6 +201,7 @@ jobs:
               -t "$remaining" \
               -fps_mode cfr -r ${FPS} \
               -c:v libx264 -preset ${PRESET} -tune zerolatency -threads 2 \
+              -x264-params "ref=1:bframes=0" \
               -b:v ${VBIT} -maxrate ${VMAX} -bufsize ${VBUF} \
               -g $((FPS*2)) -keyint_min $((FPS*2)) -sc_threshold 0 \
               -pix_fmt yuv420p \
