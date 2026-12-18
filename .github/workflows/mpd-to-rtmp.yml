@@ -1,4 +1,4 @@
-name: Live Restream DASH (ClearKey) to RTMP (Stream Copy, Best Quality)
+name: Live Restream DASH (ClearKey) to RTMP
 
 on:
   workflow_dispatch:
@@ -12,24 +12,17 @@ concurrency:
   group: live-restream
   cancel-in-progress: true
 
-permissions:
-  contents: read
-
 jobs:
   live:
     runs-on: ubuntu-latest
     timeout-minutes: 355
 
     steps:
-      - name: Checkout
-        uses: actions/checkout@v4
-
       - name: Install FFmpeg and tools
         run: |
           sudo apt-get update
-          sudo apt-get install -y ffmpeg xxd jq
+          sudo apt-get install -y ffmpeg xxd
           ffmpeg -version | head -n 1
-          nproc
 
       - name: Validate and convert secrets
         env:
@@ -43,34 +36,43 @@ jobs:
           STREAM_KEY:     ${{ secrets.STREAM_KEY }}
         run: |
           set -e
+
           for v in MPD_URL MPD_ORIGIN MPD_REFERER MPD_USER_AGENT \
                    CLEARKEY_KID CLEARKEY_KEY RTMP_URL STREAM_KEY; do
             [ -n "${!v}" ] || { echo "::error::Missing secret: $v"; exit 1; }
           done
 
+          # Convert Base64URL -> hex, but pass through if already 32-char hex
           to_hex() {
             local v="$1"
             if [[ "$v" =~ ^[0-9a-fA-F]{32}$ ]]; then
-              echo "${v,,}"
+              echo "${v,,}"   # already hex, lowercase
             else
               echo -n "$v" | tr '_-' '/+' | base64 -d 2>/dev/null | xxd -p -c 256
             fi
           }
+
           KEY_HEX=$(to_hex "$CLEARKEY_KEY")
           KID_HEX=$(to_hex "$CLEARKEY_KID")
-          [[ "$KEY_HEX" =~ ^[0-9a-f]{32}$ ]] || { echo "::error::CLEARKEY_KEY bad: '$KEY_HEX'"; exit 1; }
-          [[ "$KID_HEX" =~ ^[0-9a-f]{32}$ ]] || { echo "::error::CLEARKEY_KID bad: '$KID_HEX'"; exit 1; }
+
+          [[ "$KEY_HEX" =~ ^[0-9a-f]{32}$ ]] || { echo "::error::CLEARKEY_KEY could not be converted to 32-hex (got '$KEY_HEX', len=${#KEY_HEX})"; exit 1; }
+          [[ "$KID_HEX" =~ ^[0-9a-f]{32}$ ]] || { echo "::error::CLEARKEY_KID could not be converted to 32-hex (got '$KID_HEX', len=${#KID_HEX})"; exit 1; }
+
+          echo "KEY_HEX=$KEY_HEX"
+          echo "KID_HEX=$KID_HEX"
 
           SERVER="${RTMP_URL%/}"
+
           {
             echo "SERVER=$SERVER"
             echo "STREAM_KEY=$STREAM_KEY"
             echo "KEY_HEX=$KEY_HEX"
             echo "KID_HEX=$KID_HEX"
           } >> "$GITHUB_ENV"
-          echo "Secrets OK. KEY_HEX=$KEY_HEX"
 
-      - name: Go live (stream copy, no re-encode)
+          echo "All required secrets present and ClearKey converted."
+
+      - name: Go live (auto-restart loop)
         env:
           MPD_URL:        ${{ secrets.MPD_URL }}
           MPD_ORIGIN:     ${{ secrets.MPD_ORIGIN }}
@@ -79,12 +81,16 @@ jobs:
           MAX_MIN:        ${{ github.event.inputs.max_minutes }}
         run: |
           set -uo pipefail
+
           PUSH_URL="${SERVER}/${STREAM_KEY}"
           DEADLINE=$(( $(date +%s) + MAX_MIN * 60 ))
+
+          # Build header string with real CRLF separators
           HEADER_STR=$(printf 'Origin: %s\r\nReferer: %s\r\n' "$MPD_ORIGIN" "$MPD_REFERER")
 
           echo "::notice::Going live until $(date -d @${DEADLINE} -u '+%H:%M UTC')"
           echo "Pushing to: ${SERVER}/****"
+          echo "Using ClearKey KEY (hex, len ${#KEY_HEX}) and KID (hex, len ${#KID_HEX})"
 
           attempt=0
           while [ "$(date +%s)" -lt "$DEADLINE" ]; do
@@ -96,20 +102,17 @@ jobs:
               -user_agent "$MPD_USER_AGENT" \
               -headers "$HEADER_STR" \
               -cenc_decryption_key "$KEY_HEX" \
-              -rw_timeout 15000000 \
-              -reconnect 1 -reconnect_streamed 1 -reconnect_delay_max 10 \
-              -analyzeduration 5000000 -probesize 5000000 \
-              -fflags +genpts+discardcorrupt \
-              -re -readrate_catchup 1.0 \
-              -i "$MPD_URL" \
-              -map 0:v:0? -map 0:a:0? \
+              -re -i "$MPD_URL" \
               -t "$remaining" \
-              -c:v copy \
+              -c:v libx264 -preset veryfast -tune zerolatency \
+              -b:v 3000k -maxrate 3000k -bufsize 6000k \
+              -g 60 -keyint_min 60 -sc_threshold 0 \
+              -pix_fmt yuv420p \
               -c:a aac -b:a 128k -ar 44100 \
-              -avoid_negative_ts make_zero \
               -f flv "$PUSH_URL" \
               || echo "::warning::ffmpeg exited with $? (attempt $attempt)"
 
             sleep $(( attempt < 5 ? 2**attempt : 30 ))
           done
+
           echo "::notice::Live session finished after ${attempt} attempts"
