@@ -159,23 +159,22 @@ jobs:
           DEADLINE=$(( $(date +%s) + MAX_MIN * 60 ))
           HEADER_STR=$(printf 'Origin: %s\r\nReferer: %s\r\n' "$MPD_ORIGIN" "$MPD_REFERER")
 
-          # ---- 720p output, M3U8-proven fast settings ----
-          # Same encoder config that gave speed=1.11x on M3U8:
-          # veryfast + zerolatency + threads 2 + 4000k bitrate.
-          # Output capped at 720p (source is already <=720p from detect step).
+          # ---- 720p output, ClearKey-balanced settings ----
+          # M3U8 parity minus the ClearKey decrypt tax (~10-15% CPU).
+          # ultrafast + minimal x264 params + 3200k closes the gap.
           FPS=25
           if [ "${VID_H:-0}" -ge 720 ]; then
             OUT_W=1280; OUT_H=720
-            VBIT=4000k; VMAX=4000k; VBUF=8000k
-            LOGO_W=160
+            VBIT=3200k; VMAX=3200k; VBUF=6400k
+            LOGO_W=140
           elif [ "${VID_H:-0}" -ge 480 ]; then
             OUT_W=854; OUT_H=480
-            VBIT=2500k; VMAX=2500k; VBUF=5000k
-            LOGO_W=120
+            VBIT=2000k; VMAX=2000k; VBUF=4000k
+            LOGO_W=110
           else
             OUT_W=${VID_W}; OUT_H=${VID_H}
-            VBIT=1500k; VMAX=1500k; VBUF=3000k
-            LOGO_W=100
+            VBIT=1200k; VMAX=1200k; VBUF=2400k
+            LOGO_W=90
           fi
 
           echo "::notice::SOURCE ${VID_W}x${VID_H} @ ${SRC_BITRATE} bps"
@@ -186,7 +185,6 @@ jobs:
             -vf "scale=${LOGO_W}:-1,format=rgba" \
             /tmp/logo_scaled.png
 
-          # Match M3U8 filter: overlay at native res, no scaling when source is 720p.
           if [ "${OUT_W}" = "${VID_W}" ] && [ "${OUT_H}" = "${VID_H}" ]; then
             FILTER="[0:${VIDEO_INDEX}]setsar=1,fps=${FPS}[v0];[v0][1:v]overlay=W-w-30:30:format=auto:eof_action=pass[v]"
           else
@@ -219,7 +217,8 @@ jobs:
               -map "[v]" -map 0:a? \
               -t "$remaining" \
               -fps_mode cfr -r ${FPS} \
-              -c:v libx264 -preset veryfast -tune zerolatency -threads 2 \
+              -c:v libx264 -preset ultrafast -tune zerolatency -threads 2 \
+              -x264-params "ref=1:bframes=0:scenecut=0" \
               -b:v ${VBIT} -maxrate ${VMAX} -bufsize ${VBUF} \
               -pix_fmt yuv420p \
               -g 60 -keyint_min 60 -sc_threshold 0 \
