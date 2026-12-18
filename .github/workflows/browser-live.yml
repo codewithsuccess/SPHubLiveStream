@@ -159,20 +159,23 @@ jobs:
           DEADLINE=$(( $(date +%s) + MAX_MIN * 60 ))
           HEADER_STR=$(printf 'Origin: %s\r\nReferer: %s\r\n' "$MPD_ORIGIN" "$MPD_REFERER")
 
-          # ---- Minimum-CPU output table, FPS locked at 25 ----
+          # ---- 720p output, M3U8-proven fast settings ----
+          # Same encoder config that gave speed=1.11x on M3U8:
+          # veryfast + zerolatency + threads 2 + 4000k bitrate.
+          # Output capped at 720p (source is already <=720p from detect step).
           FPS=25
           if [ "${VID_H:-0}" -ge 720 ]; then
-            OUT_W=960; OUT_H=540
-            VBIT=1500k; VMAX=1800k; VBUF=3000k
-            LOGO_W=120
+            OUT_W=1280; OUT_H=720
+            VBIT=4000k; VMAX=4000k; VBUF=8000k
+            LOGO_W=160
           elif [ "${VID_H:-0}" -ge 480 ]; then
             OUT_W=854; OUT_H=480
-            VBIT=1200k; VMAX=1500k; VBUF=2400k
-            LOGO_W=100
+            VBIT=2500k; VMAX=2500k; VBUF=5000k
+            LOGO_W=120
           else
             OUT_W=${VID_W}; OUT_H=${VID_H}
-            VBIT=900k; VMAX=1200k; VBUF=1800k
-            LOGO_W=90
+            VBIT=1500k; VMAX=1500k; VBUF=3000k
+            LOGO_W=100
           fi
 
           echo "::notice::SOURCE ${VID_W}x${VID_H} @ ${SRC_BITRATE} bps"
@@ -183,10 +186,11 @@ jobs:
             -vf "scale=${LOGO_W}:-1,format=rgba" \
             /tmp/logo_scaled.png
 
+          # Match M3U8 filter: overlay at native res, no scaling when source is 720p.
           if [ "${OUT_W}" = "${VID_W}" ] && [ "${OUT_H}" = "${VID_H}" ]; then
-            FILTER="[0:${VIDEO_INDEX}]setsar=1,fps=${FPS}[v0];[v0][1:v]overlay=W-w-20:20:format=yuv420:eof_action=pass[v]"
+            FILTER="[0:${VIDEO_INDEX}]setsar=1,fps=${FPS}[v0];[v0][1:v]overlay=W-w-30:30:format=auto:eof_action=pass[v]"
           else
-            FILTER="[0:${VIDEO_INDEX}]setsar=1,fps=${FPS},scale=${OUT_W}:${OUT_H}:flags=fast_bilinear[v0];[v0][1:v]overlay=W-w-20:20:format=yuv420:eof_action=pass[v]"
+            FILTER="[0:${VIDEO_INDEX}]setsar=1,fps=${FPS},scale=${OUT_W}:${OUT_H}:flags=fast_bilinear[v0];[v0][1:v]overlay=W-w-30:30:format=auto:eof_action=pass[v]"
           fi
           printf '%s\n' "$FILTER" > /tmp/filter.txt
 
@@ -204,23 +208,24 @@ jobs:
               -user_agent "$MPD_USER_AGENT" \
               -headers "$HEADER_STR" \
               -cenc_decryption_key "$KEY_HEX" \
-              -reconnect 1 -reconnect_streamed 1 -reconnect_delay_max 5 \
+              -rw_timeout 15000000 \
+              -reconnect 1 -reconnect_streamed 1 -reconnect_delay_max 10 \
               -analyzeduration 5000000 -probesize 5000000 \
               -fflags +genpts+discardcorrupt \
-              -avoid_negative_ts make_zero \
               -re -readrate_catchup 1.0 -threads 1 -i "$MPD_URL" \
               -loop 1 -framerate ${FPS} -i /tmp/logo_scaled.png \
-              -filter_threads 2 \
+              -filter_threads 1 \
               -/filter_complex /tmp/filter.txt \
               -map "[v]" -map 0:a? \
               -t "$remaining" \
               -fps_mode cfr -r ${FPS} \
-              -c:v libx264 -preset ultrafast -threads 2 \
-              -x264-params "ref=1:bframes=0:scenecut=0:aq-mode=0:weightp=0:mbtree=0:8x8dct=0:no-deblock=1" \
+              -c:v libx264 -preset veryfast -tune zerolatency -threads 2 \
               -b:v ${VBIT} -maxrate ${VMAX} -bufsize ${VBUF} \
-              -g $((FPS*2)) -keyint_min $((FPS*2)) -sc_threshold 0 \
               -pix_fmt yuv420p \
-              -c:a aac -b:a 128k -ar 48000 \
+              -g 60 -keyint_min 60 -sc_threshold 0 \
+              -force_key_frames "expr:gte(t,n_forced*2)" \
+              -c:a aac -b:a 128k -ar 44100 \
+              -avoid_negative_ts make_zero \
               -f flv "$PUSH_URL" \
               || echo "::warning::ffmpeg exited with $? (attempt $attempt)"
 
