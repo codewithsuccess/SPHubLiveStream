@@ -75,7 +75,7 @@ jobs:
           } >> "$GITHUB_ENV"
           echo "Secrets OK. KEY_HEX=$KEY_HEX"
 
-      - name: Detect best source video quality (capped at 720p)
+      - name: Detect highest available video quality
         env:
           MPD_URL:        ${{ secrets.MPD_URL }}
           MPD_ORIGIN:     ${{ secrets.MPD_ORIGIN }}
@@ -99,24 +99,11 @@ jobs:
           VIDEO_INDEX=$(jq -r '
             [.streams[]
               | select(.codec_type == "video")
-              | select(.width != null and .height != null)
-              | select(.height <= 720)]
+              | select(.width != null and .height != null)]
             | sort_by((.width * .height), (.bit_rate // 0))
             | last
             | .index // empty
           ' streams.json)
-
-          if [ -z "$VIDEO_INDEX" ]; then
-            echo "::warning::No <=720p representation found; falling back to highest available"
-            VIDEO_INDEX=$(jq -r '
-              [.streams[]
-                | select(.codec_type == "video")
-                | select(.width != null and .height != null)]
-              | sort_by((.width * .height), (.bit_rate // 0))
-              | last
-              | .index // empty
-            ' streams.json)
-          fi
 
           if [ -z "$VIDEO_INDEX" ]; then
             echo "::error::No video representation found"
@@ -124,22 +111,20 @@ jobs:
             exit 1
           fi
 
-          read -r VID_W VID_H SRC_BR < <(jq -r --argjson idx "$VIDEO_INDEX" '
-            .streams[] | select(.index == $idx)
-            | "\(.width) \(.height) \(.bit_rate // 0)"
+          read -r VID_W VID_H < <(jq -r --argjson idx "$VIDEO_INDEX" '
+            .streams[] | select(.index == $idx) | "\(.width) \(.height)"
           ' streams.json)
 
           jq -r --argjson idx "$VIDEO_INDEX" '
             .streams[]
             | select(.index == $idx)
-            | "Selected SOURCE resolution: \(.width)x\(.height)  source bitrate: \(.bit_rate // "unknown")"
+            | "Selected resolution: \(.width)x\(.height)  bitrate: \(.bit_rate // "unknown")"
           ' streams.json
 
           {
             echo "VIDEO_INDEX=$VIDEO_INDEX"
             echo "VID_W=$VID_W"
             echo "VID_H=$VID_H"
-            echo "SRC_BITRATE=$SRC_BR"
           } >> "$GITHUB_ENV"
 
       - name: Go live (auto-restart loop, with logo overlay)
@@ -152,49 +137,42 @@ jobs:
           VIDEO_INDEX:    ${{ env.VIDEO_INDEX }}
           VID_W:          ${{ env.VID_W }}
           VID_H:          ${{ env.VID_H }}
-          SRC_BITRATE:    ${{ env.SRC_BITRATE }}
         run: |
           set -uo pipefail
           PUSH_URL="${SERVER}/${STREAM_KEY}"
           DEADLINE=$(( $(date +%s) + MAX_MIN * 60 ))
           HEADER_STR=$(printf 'Origin: %s\r\nReferer: %s\r\n' "$MPD_ORIGIN" "$MPD_REFERER")
 
-          # ---- 720p output, ClearKey-balanced settings ----
-          # M3U8 parity minus the ClearKey decrypt tax (~10-15% CPU).
-          # ultrafast + minimal x264 params + 3200k closes the gap.
-          FPS=25
-          if [ "${VID_H:-0}" -ge 720 ]; then
-            OUT_W=1280; OUT_H=720
-            VBIT=3200k; VMAX=3200k; VBUF=6400k
+          # ---- Pick realistic encoder settings based on source resolution ----
+          if [ "${VID_H:-0}" -ge 1000 ]; then
+            PRESET=superfast; VBIT=4000k; VMAX=4500k; VBUF=8000k; FPS=25
             LOGO_W=140
-          elif [ "${VID_H:-0}" -ge 480 ]; then
-            OUT_W=854; OUT_H=480
-            VBIT=2000k; VMAX=2000k; VBUF=4000k
+          elif [ "${VID_H:-0}" -ge 700 ]; then
+            PRESET=superfast; VBIT=2500k; VMAX=3000k; VBUF=5000k; FPS=25
             LOGO_W=110
           else
-            OUT_W=${VID_W}; OUT_H=${VID_H}
-            VBIT=1200k; VMAX=1200k; VBUF=2400k
+            PRESET=veryfast;  VBIT=1500k; VMAX=1800k; VBUF=3000k; FPS=25
             LOGO_W=90
           fi
 
-          echo "::notice::SOURCE ${VID_W}x${VID_H} @ ${SRC_BITRATE} bps"
-          echo "::notice::OUTPUT ${OUT_W}x${OUT_H} @ ${VBIT} fps=${FPS} logo_w=${LOGO_W}"
+          echo "::notice::Source ${VID_W}x${VID_H} -> preset=${PRESET} bitrate=${VBIT} fps=${FPS} logo_w=${LOGO_W}"
 
+          # ---- Pre-render logo once at the right size + pixel format ----
           ffmpeg -hide_banner -loglevel error -y \
             -i logo.png \
             -vf "scale=${LOGO_W}:-1,format=rgba" \
             /tmp/logo_scaled.png
 
-          if [ "${OUT_W}" = "${VID_W}" ] && [ "${OUT_H}" = "${VID_H}" ]; then
-            FILTER="[0:${VIDEO_INDEX}]setsar=1,fps=${FPS}[v0];[v0][1:v]overlay=W-w-30:30:format=auto:eof_action=pass[v]"
-          else
-            FILTER="[0:${VIDEO_INDEX}]setsar=1,fps=${FPS},scale=${OUT_W}:${OUT_H}:flags=fast_bilinear[v0];[v0][1:v]overlay=W-w-30:30:format=auto:eof_action=pass[v]"
-          fi
-          printf '%s\n' "$FILTER" > /tmp/filter.txt
+          # ---- Write the filter graph to a file ----
+          # overlay's `format` option accepts yuv420 (not yuv420p).
+          cat > /tmp/filter.txt <<EOF
+          [0:${VIDEO_INDEX}]setsar=1,fps=${FPS}[v0];
+          [v0][1:v]overlay=W-w-24:24:format=yuv420:shortest=1[v]
+          EOF
 
           echo "::notice::Going live until $(date -d @${DEADLINE} -u '+%H:%M UTC')"
           echo "Pushing to: ${SERVER}/****"
-          echo "Selected SOURCE video stream index: ${VIDEO_INDEX}"
+          echo "Selected video stream index: ${VIDEO_INDEX}"
 
           attempt=0
           while [ "$(date +%s)" -lt "$DEADLINE" ]; do
@@ -206,25 +184,22 @@ jobs:
               -user_agent "$MPD_USER_AGENT" \
               -headers "$HEADER_STR" \
               -cenc_decryption_key "$KEY_HEX" \
-              -rw_timeout 15000000 \
-              -reconnect 1 -reconnect_streamed 1 -reconnect_delay_max 10 \
+              -reconnect 1 -reconnect_streamed 1 -reconnect_delay_max 5 \
               -analyzeduration 5000000 -probesize 5000000 \
               -fflags +genpts+discardcorrupt \
-              -re -readrate_catchup 1.0 -threads 1 -i "$MPD_URL" \
+              -avoid_negative_ts make_zero \
+              -re -i "$MPD_URL" \
               -loop 1 -framerate ${FPS} -i /tmp/logo_scaled.png \
               -filter_threads 1 \
               -/filter_complex /tmp/filter.txt \
               -map "[v]" -map 0:a? \
               -t "$remaining" \
               -fps_mode cfr -r ${FPS} \
-              -c:v libx264 -preset ultrafast -tune zerolatency -threads 2 \
-              -x264-params "ref=1:bframes=0:scenecut=0" \
+              -c:v libx264 -preset ${PRESET} -tune zerolatency -threads 2 \
               -b:v ${VBIT} -maxrate ${VMAX} -bufsize ${VBUF} \
+              -g $((FPS*2)) -keyint_min $((FPS*2)) -sc_threshold 0 \
               -pix_fmt yuv420p \
-              -g 60 -keyint_min 60 -sc_threshold 0 \
-              -force_key_frames "expr:gte(t,n_forced*2)" \
-              -c:a aac -b:a 128k -ar 44100 \
-              -avoid_negative_ts make_zero \
+              -c:a aac -b:a 128k -ar 48000 \
               -f flv "$PUSH_URL" \
               || echo "::warning::ffmpeg exited with $? (attempt $attempt)"
 
