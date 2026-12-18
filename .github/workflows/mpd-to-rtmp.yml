@@ -1,4 +1,4 @@
-name: Live Restream DASH (ClearKey) to RTMP With Logo S
+name: Live Restream DASH (ClearKey) to RTMP (Stream Copy, Best Quality)
 
 on:
   workflow_dispatch:
@@ -29,11 +29,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y ffmpeg xxd jq
           ffmpeg -version | head -n 1
-
-      - name: Verify logo exists
-        run: |
-          [ -s logo.png ] || { echo "::error::logo.png not found"; ls -la; exit 1; }
-          echo "Logo size: $(stat -c%s logo.png) bytes"
+          nproc
 
       - name: Validate and convert secrets
         env:
@@ -74,75 +70,21 @@ jobs:
           } >> "$GITHUB_ENV"
           echo "Secrets OK. KEY_HEX=$KEY_HEX"
 
-      - name: Detect highest available video quality
-        env:
-          MPD_URL:        ${{ secrets.MPD_URL }}
-          MPD_ORIGIN:     ${{ secrets.MPD_ORIGIN }}
-          MPD_REFERER:    ${{ secrets.MPD_REFERER }}
-          MPD_USER_AGENT: ${{ secrets.MPD_USER_AGENT }}
-          KEY_HEX:        ${{ env.KEY_HEX }}
-        run: |
-          set -euo pipefail
-
-          HEADER_STR=$(printf 'Origin: %s\r\nReferer: %s\r\n' "$MPD_ORIGIN" "$MPD_REFERER")
-
-          ffprobe \
-            -v error \
-            -user_agent "$MPD_USER_AGENT" \
-            -headers "$HEADER_STR" \
-            -cenc_decryption_key "$KEY_HEX" \
-            -show_streams \
-            -of json \
-            "$MPD_URL" > streams.json
-
-          VIDEO_INDEX=$(jq -r '
-            [.streams[]
-              | select(.codec_type == "video")
-              | select(.width != null and .height != null)]
-            | sort_by((.width * .height), (.bit_rate // 0))
-            | last
-            | .index // empty
-          ' streams.json)
-
-          if [ -z "$VIDEO_INDEX" ]; then
-            echo "::error::No video representation found"
-            cat streams.json
-            exit 1
-          fi
-
-          jq -r --argjson idx "$VIDEO_INDEX" '
-            .streams[]
-            | select(.index == $idx)
-            | "Selected resolution: \(.width)x\(.height)  bitrate: \(.bit_rate // "unknown")"
-          ' streams.json
-
-          echo "VIDEO_INDEX=$VIDEO_INDEX" >> "$GITHUB_ENV"
-
-      - name: Go live (auto-restart loop, with logo overlay)
+      - name: Go live (stream copy, no re-encode)
         env:
           MPD_URL:        ${{ secrets.MPD_URL }}
           MPD_ORIGIN:     ${{ secrets.MPD_ORIGIN }}
           MPD_REFERER:    ${{ secrets.MPD_REFERER }}
           MPD_USER_AGENT: ${{ secrets.MPD_USER_AGENT }}
           MAX_MIN:        ${{ github.event.inputs.max_minutes }}
-          VIDEO_INDEX:    ${{ env.VIDEO_INDEX }}
         run: |
           set -uo pipefail
           PUSH_URL="${SERVER}/${STREAM_KEY}"
           DEADLINE=$(( $(date +%s) + MAX_MIN * 60 ))
           HEADER_STR=$(printf 'Origin: %s\r\nReferer: %s\r\n' "$MPD_ORIGIN" "$MPD_REFERER")
 
-          # Write the filter graph to a file — no shell quoting problems
-          # [0:VIDEO_INDEX] selects the highest quality video stream chosen above
-          cat > /tmp/filter.txt <<EOF
-          [0:${VIDEO_INDEX}]setsar=1[v0];
-          [1:v]scale=150:-1[logo];
-          [v0][logo]overlay=W-w-24:24:format=auto[v]
-          EOF
-
           echo "::notice::Going live until $(date -d @${DEADLINE} -u '+%H:%M UTC')"
           echo "Pushing to: ${SERVER}/****"
-          echo "Selected video stream index: ${VIDEO_INDEX}"
 
           attempt=0
           while [ "$(date +%s)" -lt "$DEADLINE" ]; do
@@ -154,16 +96,17 @@ jobs:
               -user_agent "$MPD_USER_AGENT" \
               -headers "$HEADER_STR" \
               -cenc_decryption_key "$KEY_HEX" \
-              -re -i "$MPD_URL" \
-              -loop 1 -framerate 25 -i logo.png \
-              -filter_complex_script /tmp/filter.txt \
-              -map "[v]" -map 0:a? \
+              -rw_timeout 15000000 \
+              -reconnect 1 -reconnect_streamed 1 -reconnect_delay_max 10 \
+              -analyzeduration 5000000 -probesize 5000000 \
+              -fflags +genpts+discardcorrupt \
+              -re -readrate_catchup 1.0 \
+              -i "$MPD_URL" \
+              -map 0:v:0? -map 0:a:0? \
               -t "$remaining" \
-              -c:v libx264 -preset veryfast -tune zerolatency -threads 0 \
-              -b:v 6000k -maxrate 6500k -bufsize 12000k \
-              -g 60 -keyint_min 60 -sc_threshold 0 \
-              -pix_fmt yuv420p \
-              -c:a aac -b:a 128k -ar 48000 \
+              -c:v copy \
+              -c:a aac -b:a 128k -ar 44100 \
+              -avoid_negative_ts make_zero \
               -f flv "$PUSH_URL" \
               || echo "::warning::ffmpeg exited with $? (attempt $attempt)"
 
