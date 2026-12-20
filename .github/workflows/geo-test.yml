@@ -1,0 +1,26 @@
+
+name: SPHub Geo Access Test
+
+on:
+  workflow_dispatch:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check runner location
+        run: |
+          echo "Checking GitHub runner location..."
+          curl -s https://ipinfo.io/json
+
+      - name: Test stream access
+        env:
+          STREAM_URL: ${{ secrets.M3U8_URL }}
+        run: |
+          echo "Testing stream access..."
+          curl -L -sS \
+            -A "Mozilla/5.0" \
+            -o /dev/null \
+            -w "HTTP Status: %{http_code}\nDownload Speed: %{speed_download}\n" \
+            --max-time 30 \
+            "$STREAM_URL"
